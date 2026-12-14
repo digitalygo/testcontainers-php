@@ -46,6 +46,60 @@ class TarBuilderTest extends TestCase
         parent::tearDown();
     }
 
+    public function testLinuxArchiveRemainsPrivateInCheckedParent(): void
+    {
+        if (PHP_OS_FAMILY !== 'Linux') {
+            self::markTestSkipped('Linux temporary directory policy only.');
+        }
+
+        $archive = (new TarBuilder())->addContent(self::TEST_CONTENT, 'item')->buildTarArchive();
+        try {
+            self::assertSame(realpath(sys_get_temp_dir()), dirname($archive));
+            self::assertStringEndsWith('.tar', $archive);
+            self::assertSame(0o600, fileperms($archive) & 0o777);
+            self::assertSame(fileowner($this->tempDir), fileowner($archive));
+        } finally {
+            unlink($archive);
+        }
+    }
+
+    /** @return iterable<string, array{int, string, bool}> */
+    public static function tempParents(): iterable
+    {
+        yield 'private' => [0o700, '', true];
+        yield 'protected ancestor' => [0o755, '/child', true];
+        yield 'sticky shared parent' => [0o1777, '', true];
+        yield 'private child under sticky ancestor' => [0o1777, '/child', true];
+        yield 'shared parent' => [0o777, '', false];
+        yield 'group writable ancestor' => [0o770, '/child', false];
+        yield 'world writable ancestor' => [0o707, '/child', false];
+        yield 'not a directory' => [0o700, '/file', false];
+        yield 'missing' => [0o700, '/missing', false];
+        yield 'parent component' => [0o700, '/child/..', false];
+        yield 'current component' => [0o700, '/./child', false];
+    }
+
+    /** @dataProvider tempParents */
+    public function testLinuxTempParentPolicy(int $mode, string $suffix, bool $allowed): void
+    {
+        if (PHP_OS_FAMILY !== 'Linux') {
+            self::markTestSkipped('Linux temporary directory policy only.');
+        }
+
+        chmod($this->tempDir, 0o700);
+        $parent = $this->tempDir . '/parent';
+        mkdir($parent . '/child', 0o700, true);
+        touch($parent . '/file');
+        chmod($parent, $mode);
+        // Exercise explicit paths without changing PHP's process-wide temp directory.
+        $check = new \ReflectionMethod(TarBuilder::class, 'checkTempParent');
+        if (!$allowed) {
+            $this->expectException(RuntimeException::class);
+            $this->expectExceptionMessage('trusted absolute temporary directory');
+        }
+        self::assertNull($check->invoke(new TarBuilder(), $parent . $suffix));
+    }
+
     public function testShouldAddSingleFile(): void
     {
         $sourceFile = $this->tempDir . '/file.txt';

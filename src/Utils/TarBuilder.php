@@ -80,7 +80,11 @@ class TarBuilder
     public function buildTarArchive(): string
     {
         // Keep the staging boundary private even when the archive root has a custom mode.
-        $workspace = $this->createTempDir();
+        $parent = sys_get_temp_dir();
+        if (PHP_OS_FAMILY === 'Linux') {
+            $this->checkTempParent($parent);
+        }
+        $workspace = $this->createTempDir($parent);
         try {
             $tempDir = $workspace . '/root';
             if (!mkdir($tempDir)) {
@@ -90,6 +94,18 @@ class TarBuilder
             $this->copyDirectoriesToLocalDir($tempDir, $this->directories);
             $this->createFilesFromContent($tempDir, $this->contents);
 
+            if (PHP_OS_FAMILY === 'Linux') {
+                // Publish only the finished, caller-owned file into the checked parent.
+                $archive = $workspace . '/archive.tar';
+                $this->runTarCommand($archive, $tempDir);
+                $tarFilePath = $parent . '/tc_tar_' . bin2hex(random_bytes(16)) . '.tar';
+                if (!chmod($archive, 0o600) || !rename($archive, $tarFilePath)) {
+                    throw new RuntimeException('Failed to publish tar archive');
+                }
+                return $tarFilePath;
+            }
+
+            // Other Docker hosts retain their platform's temporary file handling.
             $tarFilePath = $this->createTempTarPath();
             $this->runTarCommand($tarFilePath, $tempDir);
             return $tarFilePath;
@@ -105,9 +121,46 @@ class TarBuilder
         $this->contents = [];
     }
 
-    private function createTempDir(): string
+    private function checkTempParent(string $parent): void
     {
-        $tmpDirName = sys_get_temp_dir() . '/tc_files_' . bin2hex(random_bytes(16));
+        $error = 'Expected a trusted absolute temporary directory for tar staging';
+        // Reject paths if shell escaping would drop bytes under the current locale.
+        if (!str_starts_with($parent, '/') || str_contains($parent, "\0")
+            || escapeshellarg($parent) !== "'" . str_replace("'", "'\\''", $parent) . "'") {
+            throw new RuntimeException($error);
+        }
+
+        if (function_exists('posix_geteuid')) {
+            $uid = posix_geteuid();
+        } else {
+            $status = @file_get_contents('/proc/self/status');
+            if (!$status || !preg_match('/^Uid:\s+\d+\s+(\d+)/m', $status, $matches)) {
+                throw new RuntimeException('Cannot determine effective user for tar staging');
+            }
+            $uid = (int) $matches[1];
+        }
+
+        clearstatcache(true);
+        $path = '';
+        foreach (explode('/', rtrim($parent, '/')) as $component) {
+            if ($component === '.' || $component === '..') {
+                throw new RuntimeException($error);
+            }
+            $path = rtrim($path, '/') . '/' . $component;
+            $stat = @lstat($path);
+            // Sticky directories protect the next entry only if its owner is trusted too.
+            // Check every component, starting at /; we create the final entries ourselves.
+            if (!$stat || ($stat['mode'] & 0o170000) !== 0o040000
+                || !in_array($stat['uid'], [0, $uid], true)
+                || (($stat['mode'] & 0o022) && !($stat['mode'] & 0o1000))) {
+                throw new RuntimeException($error);
+            }
+        }
+    }
+
+    private function createTempDir(string $parent): string
+    {
+        $tmpDirName = $parent . '/tc_files_' . bin2hex(random_bytes(16));
         if (!mkdir($tmpDirName, 0o700)) {
             throw new RuntimeException("Failed to create temp directory: {$tmpDirName}");
         }
