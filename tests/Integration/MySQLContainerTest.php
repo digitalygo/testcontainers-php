@@ -13,15 +13,17 @@ class MySQLContainerTest extends ContainerTestCase
         $this->container = (new MySQLContainer())
             ->withMySQLDatabase('foo')
             ->withMySQLUser('bar', 'baz')
+            ->withLoopbackBinding()
             ->start();
     }
 
     public function testMySQLContainer(): void
     {
+        $host = $this->container->getHost();
         $pdo = new \PDO(
             sprintf(
                 'mysql:host=%s;port=%d',
-                $this->container->getHost(),
+                $host === 'localhost' ? '127.0.0.1' : $host,
                 $this->container->getFirstMappedPort()
             ),
             'bar',

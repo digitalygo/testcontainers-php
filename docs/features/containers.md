@@ -16,6 +16,14 @@ $container = (new GenericContainer('alpine:3.20'))
 
 The image name can include a registry, a tag, and a digest, for example `registry.example.com:5000/team/app:1.0@sha256:…`. A digest pins the exact image that gets pulled. Invalid names, such as ones with uppercase letters, are rejected by the constructor with an `InvalidArgumentException`.
 
+## Docker startup failures
+
+If copying, starting or waiting fails, `start()` inspects the full ID returned by Docker. It requests one forced removal only if the inspected container has that exact ID. An absent container, mismatched or missing ID, or failed inspection skips removal. Rollback never retries, requests volume removal or deletes networks. It rethrows the original startup failure. After a successful start, the caller still owns `stop()`.
+
+Docker can resolve a missing ID as a container name. The ID check rejects that fallback during inspection, but Docker has no atomic compare-and-delete. Another daemon user could replace the target with a container named after its ID between inspection and deletion. Use a trusted daemon.
+
+A rejected, missing or malformed create reply never authorizes removal by name or by a previous ID. If Docker committed the create but lost the reply, a container can remain. A lost delete reply also leaves the outcome unknown. Check the daemon's records and verify ownership before manual cleanup.
+
 ## Common container options
 
 ### Environment variables

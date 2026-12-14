@@ -12,6 +12,7 @@ class OpenSearchContainerTest extends ContainerTestCase
     {
         $this->container = (new OpenSearchContainer())
             ->withDisabledSecurityPlugin()
+            ->withLoopbackBinding()
             ->start();
     }
 

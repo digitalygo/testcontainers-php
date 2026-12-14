@@ -13,6 +13,7 @@ class PostgreSQLContainerTest extends ContainerTestCase
         $this->container = (new PostgresContainer())
             ->withPostgresUser('bar')
             ->withPostgresDatabase('foo')
+            ->withLoopbackBinding()
             ->start();
     }
 

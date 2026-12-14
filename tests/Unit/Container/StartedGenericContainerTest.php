@@ -32,6 +32,32 @@ class StartedGenericContainerTest extends TestCase
         self::assertSame(7, $container->getExitCode());
     }
 
+    /**
+     * @uses \Testcontainers\Utils\HostResolver
+     */
+    public function testGetHostWithoutOverrideUsesDockerEndpoint(): void
+    {
+        $container = new StartedGenericContainer('container-id', $this->createMock(DockerClient::class));
+        $override = getenv('TESTCONTAINERS_HOST_OVERRIDE');
+        $endpoint = getenv('DOCKER_HOST');
+        try {
+            self::assertTrue(putenv('TESTCONTAINERS_HOST_OVERRIDE'));
+            self::assertTrue(putenv('DOCKER_HOST=tcp://docker.invalid:2375'));
+            self::assertSame('docker.invalid', $container->getHost());
+
+            self::assertTrue(putenv('DOCKER_HOST'));
+            self::assertSame('127.0.0.1', $container->getHost());
+
+            if (!file_exists('/.dockerenv')) {
+                self::assertTrue(putenv('DOCKER_HOST=unix:///var/run/docker.sock'));
+                self::assertSame('localhost', $container->getHost());
+            }
+        } finally {
+            putenv($endpoint === false ? 'DOCKER_HOST' : 'DOCKER_HOST=' . $endpoint);
+            putenv($override === false ? 'TESTCONTAINERS_HOST_OVERRIDE' : 'TESTCONTAINERS_HOST_OVERRIDE=' . $override);
+        }
+    }
+
     public function testRestartClearsCachedInspectResponse(): void
     {
         $docker = $this->createMock(DockerClient::class);

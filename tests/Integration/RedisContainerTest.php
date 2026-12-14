@@ -12,6 +12,7 @@ class RedisContainerTest extends ContainerTestCase
     public function setUp(): void
     {
         $this->container = (new RedisContainer())
+            ->withLoopbackBinding()
             ->start();
     }
 

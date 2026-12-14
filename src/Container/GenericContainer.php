@@ -7,6 +7,7 @@ namespace Testcontainers\Container;
 use Docker\API\Exception\ContainerCreateNotFoundException;
 use Docker\API\Model\ContainerCreateResponse;
 use Docker\API\Model\ContainersCreatePostBody;
+use Docker\API\Model\ContainersIdJsonGetResponse200;
 use Docker\API\Model\EndpointSettings;
 use Docker\API\Model\HealthConfig;
 use Docker\API\Model\HostConfig;
@@ -114,6 +115,8 @@ class GenericContainer implements TestContainer
 
     /** @var array<string> List of exposed ports in the format ['8080/tcp'] */
     protected array $exposedPorts = [];
+
+    private string $dockerBindIp = '0.0.0.0';
 
     /**
      * @throws InvalidArgumentException If the image name is not a valid Docker image name.
@@ -287,6 +290,13 @@ class GenericContainer implements TestContainer
         return $this;
     }
 
+    public function withLoopbackBinding(): static
+    {
+        $this->dockerBindIp = '127.0.0.1';
+
+        return $this;
+    }
+
     public function withName(string $name): static
     {
         $this->name = $name;
@@ -364,10 +374,9 @@ class GenericContainer implements TestContainer
         if ($this->name !== null) {
             $queryParameters['name'] = $this->name;
         }
+        $docker = $this->dockerClient;
         try {
-            /** @var ContainerCreateResponse|null $containerCreateResponse */
-            $containerCreateResponse = $this->dockerClient->containerCreate($containerConfig, $queryParameters);
-            $this->id = $containerCreateResponse?->getId() ?? '';
+            $containerCreateResponse = $docker->containerCreate($containerConfig, $queryParameters);
         } catch (ContainerCreateNotFoundException) {
             if ($this->startAttempts >= self::MAX_START_ATTEMPTS) {
                 throw new RuntimeException("Failed to start container after pulling image.");
@@ -378,16 +387,33 @@ class GenericContainer implements TestContainer
             return $this->start();
         }
 
-        if ($this->filesToCopy !== [] || $this->directoriesToCopy !== [] || $this->contentsToCopy !== []) {
-            $this->copyToContainer();
+        $createdId = $containerCreateResponse instanceof ContainerCreateResponse ? $containerCreateResponse->getId() : null;
+        if ($createdId === null || preg_match('/\A[0-9a-f]{64}\z/', $createdId) !== 1) {
+            throw new RuntimeException('Docker create did not return a full container ID');
         }
 
-        $this->dockerClient->containerStart($this->id);
+        $this->id = $createdId;
+        try {
+            if ($this->filesToCopy !== [] || $this->directoriesToCopy !== [] || $this->contentsToCopy !== []) {
+                $this->copyToContainer();
+            }
+            $docker->containerStart($createdId);
+            $startedContainer = new StartedGenericContainer($createdId);
+            $this->waitStrategy->wait($startedContainer);
 
-        $startedContainer = new StartedGenericContainer($this->id);
-        $this->waitStrategy->wait($startedContainer);
-
-        return $startedContainer;
+            return $startedContainer;
+        } catch (\Throwable $failure) {
+            try {
+                // Docker can resolve a missing ID as a name after auto-removal.
+                $inspect = $docker->containerInspect($createdId);
+                if ($inspect instanceof ContainersIdJsonGetResponse200 && $inspect->getId() === $createdId) {
+                    $docker->containerDelete($createdId, ['force' => true]);
+                }
+            } catch (\Throwable) {
+                // Inspection or removal errors must not hide the startup failure.
+            }
+            throw $failure;
+        }
     }
 
     private function startPodman(): StartedGenericContainer
@@ -536,19 +562,31 @@ class GenericContainer implements TestContainer
             $queryParams['copyUIDGID'] = 'true';
         }
 
-        /**
-         * TODO: should be improved. Currently without using dummy $result or FETCH_RESPONSE, the request is failing.
-         * Probably an issue with the beluga-php/docker-php client library.
-         * */
-        $result = $this->dockerClient->putContainerArchive(
-            $this->id,
-            $handle,
-            $queryParams,
-            $this->dockerClient::FETCH_RESPONSE
-        );
-
-        fclose($handle);
-        unlink($tarFilePath);
+        $uploaded = false;
+        try {
+            $result = $this->dockerClient->putContainerArchive(
+                $this->id,
+                $handle,
+                $queryParams,
+                $this->dockerClient::FETCH_RESPONSE
+            );
+            // FETCH_RESPONSE bypasses docker-php's HTTP error mapping.
+            if ($result?->getStatusCode() !== 200) {
+                throw new RuntimeException('Docker archive upload failed: ' . ($result === null ? 'no response' : 'HTTP ' . $result->getStatusCode()));
+            }
+            $uploaded = true;
+        } finally {
+            try {
+                if (is_resource($handle)) {
+                    fclose($handle);
+                }
+                unlink($tarFilePath);
+            } catch (\Throwable $cleanupFailure) {
+                if ($uploaded) {
+                    throw $cleanupFailure;
+                }
+            }
+        }
     }
 
 
@@ -642,7 +680,7 @@ class GenericContainer implements TestContainer
             if ($this->useCustomPortGenerator || $this->portGenerator !== $this->defaultPortGenerator) {
                 $portBinding->setHostPort((string)$this->portGenerator->generatePort());
             }
-            $portBinding->setHostIp('0.0.0.0');
+            $portBinding->setHostIp($this->dockerBindIp);
             $portBindings[$port] = [$portBinding];
         }
 

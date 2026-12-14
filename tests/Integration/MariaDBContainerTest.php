@@ -13,15 +13,17 @@ class MariaDBContainerTest extends ContainerTestCase
         $this->container = (new MariaDBContainer())
             ->withMariaDBDatabase('foo')
             ->withMariaDBUser('bar', 'baz')
+            ->withLoopbackBinding()
             ->start();
     }
 
     public function testMariaDBContainer(): void
     {
+        $host = $this->container->getHost();
         $pdo = new \PDO(
             sprintf(
                 'mysql:host=%s;port=%d',
-                $this->container->getHost(),
+                $host === 'localhost' ? '127.0.0.1' : $host,
                 $this->container->getFirstMappedPort()
             ),
             'bar',
