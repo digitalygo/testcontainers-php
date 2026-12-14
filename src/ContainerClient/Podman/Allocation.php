@@ -14,7 +14,8 @@ final class Allocation
 
     private ?string $identity = null;
     private readonly string $nonce;
-    private ?float $uncertainUntil = null;
+    private bool $attempted = false;
+    private bool $confirmed = false;
 
     public function __construct(
         private readonly Libpod $api,
@@ -44,20 +45,27 @@ final class Allocation
         if ($this->kind === 'volumes') {
             $spec = ['Name' => $this->name, 'Labels' => $spec['labels']];
         }
+        $this->attempted = true;
         try {
             $reply = $this->api->json('POST', "$this->kind/create", $spec, $this->kind === 'networks' ? 200 : 201);
-            $this->identity = $this->identity($reply);
-        } catch (\Throwable $e) {
-            // A disconnected or timed-out POST can still commit. Keep its exact intent for reconciliation.
-            if ($e->getCode() < 400 || $e->getCode() >= 500) {
-                $this->uncertainUntil = microtime(true) + 20;
+        } catch (RuntimeException $e) {
+            // A name conflict rejects this POST. Other failures may hide a committed or late effect.
+            if ($e->getCode() === 409) {
+                $this->attempted = false;
             }
             throw $e;
         }
+        $this->identity = $this->identity($reply);
         if (!$this->owned()) {
             throw new RuntimeException("Could not verify ownership of $this->kind/$this->name");
         }
+        $this->confirmed = true;
         return $this->kind === 'containers' ? Libpod::id($this->identity) : $this->name;
+    }
+
+    public function pending(): bool
+    {
+        return !$this->confirmed;
     }
 
     public function matchesContainer(string $id): bool
@@ -82,7 +90,9 @@ final class Allocation
         return "$this->kind/$key";
     }
 
-    /** @phpstan-impure */
+    /** Returns false only for HTTP 404. Mismatches and failed lookups are not absence.
+     * @phpstan-impure
+     */
     private function owned(): bool
     {
         try {
@@ -96,22 +106,51 @@ final class Allocation
         $metadata = $this->kind === 'containers' ? Libpod::map($info['Config'] ?? null) : $info;
         $labels = Libpod::map($metadata['Labels'] ?? $metadata['labels'] ?? []);
         if (($labels[self::SESSION] ?? null) !== $this->session || ($labels[self::ALLOCATION] ?? null) !== $this->nonce) {
-            return false;
+            throw new RuntimeException("Podman ownership mismatch for $this->kind/$this->name");
         }
         $identity = $this->identity($info);
         if (($info['Name'] ?? $info['name'] ?? null) !== $this->name || ($this->identity !== null && $this->identity !== $identity)) {
-            return false;
+            throw new RuntimeException("Podman name or identity mismatch for $this->kind/$this->name");
         }
         $this->identity = $identity;
-        $this->uncertainUntil = null;
         return true;
+    }
+
+    /** A name inspect miss alone cannot retire an intent. */
+    private function confirmAbsence(): bool
+    {
+        if ($this->identity === null) {
+            // An uncertain POST may still take effect.
+            return false;
+        }
+        if ($this->kind === 'containers') {
+            // The preceding inspect already used the full ID.
+            return true;
+        }
+        try {
+            if ($this->kind === 'networks') {
+                $this->api->request('GET', "networks/$this->identity/json", [200]);
+            } else {
+                // HasVolume tests the exact name, not a prefix. There is no volume ID predicate.
+                $this->api->request('GET', "volumes/$this->name/exists", [204]);
+            }
+        } catch (RuntimeException $e) {
+            if ($e->getCode() === 404) {
+                return true;
+            }
+            throw $e;
+        }
+        return false;
     }
 
     /** Returns false if another reconciliation pass is needed. */
     public function remove(): bool
     {
+        if (!$this->attempted) {
+            return true;
+        }
         if (!$this->owned()) {
-            return $this->uncertainUntil === null || microtime(true) >= $this->uncertainUntil;
+            return $this->confirmAbsence();
         }
         $path = $this->path();
         if ($this->kind === 'containers') {
@@ -122,6 +161,6 @@ final class Allocation
         }
         $this->api->request('DELETE', $path, [200, 204, 404]);
         // Some Libpod endpoints return 200 with a per-object removal error.
-        return !$this->owned();
+        return !$this->owned() && $this->confirmAbsence();
     }
 }

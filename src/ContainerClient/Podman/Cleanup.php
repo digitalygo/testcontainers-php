@@ -68,6 +68,11 @@ final class Cleanup
                 if ($kind === 'stop') {
                     $result = $this->stop($name);
                 } else {
+                    foreach ($this->resources as $prior) {
+                        if ($prior->pending()) {
+                            throw new RuntimeException('An earlier Podman allocation is unresolved; close the session');
+                        }
+                    }
                     // The helper executes the POST itself, so a killed caller cannot interrupt registration.
                     $resource = new Allocation($this->api, $this->token, $kind, $name);
                     $this->resources[] = $resource;
@@ -156,7 +161,7 @@ final class Cleanup
             $helper->serve();
         } finally {
             $ok = $helper->drain();
-            self::reply($ok ? 'closed' : 'Podman cleanup incomplete: resources still in use or service unavailable', !$ok);
+            self::reply($ok ? 'closed' : 'Podman cleanup incomplete: unresolved creation, ownership, removal or lookup', !$ok);
         }
     }
 }

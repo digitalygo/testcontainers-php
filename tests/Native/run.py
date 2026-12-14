@@ -216,7 +216,8 @@ def main():
     prefix = 'tcphp-' + secrets.token_hex(12)
     live = resources(prefix + '-live')
     killed = resources(prefix + '-kill')
-    extra = [('containers', prefix + '-live-' + suffix) for suffix in ('peer', 'failed', 'cold', 'hot')]
+    extra = [('containers', prefix + '-live-' + suffix)
+             for suffix in ('peer', 'health', 'exec', 'exec-timeout', 'failed', 'cold', 'hot')]
     managed = live[:2] + extra + [('containers', prefix + '-live-lost')] + killed[:2] + live[2:] + killed[2:]
     external = [(kind, prefix + '-external') for kind in ('networks', 'volumes')]
     require(not any(inspect(key) for key in managed + external), 'fixture collision')

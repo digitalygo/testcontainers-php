@@ -19,7 +19,9 @@ Socket selection, in order:
 2. `$XDG_RUNTIME_DIR/podman/podman.sock` when the runtime directory is set.
 3. `/run/user/<effective-uid>/podman/podman.sock` otherwise.
 
-Use only a trusted socket. The service has the current user's access to host files and processes. Do not mount its socket into your application containers.
+Choose a trusted service running as your effective user. Use an absolute path of at most 107 bytes without symlinks, repeated separators or `.` and `..` components. The socket must have a single hard link. Directories must belong to root or that user and must not allow group or other writes. A root-owned sticky directory such as `/tmp` is allowed only with a private user-owned directory immediately below it. The socket must belong to your effective user and reject writes by others. Group writes are allowed only beneath a private user-owned directory, as with a `0660` socket under a `0700` runtime directory.
+
+Each client checks path ownership, permissions and filesystem identity before connecting and after each response, including authenticated pulls. Reopen the session if the socket changes. These checks trust root and processes with your UID. PHP ext-curl does not expose the connected descriptor for a kernel peer check. A pathname check and connection are not atomic, and a later check cannot recall credentials already sent. Do not share the account with untrusted processes or mount the socket into application containers.
 
 ```bash
 export TESTCONTAINERS_PROVIDER=podman
@@ -54,7 +56,7 @@ Only `createNetwork()` and `createVolume()` allocate managed networks and volume
 
 A separate PHP process validates the service and its parent before acknowledging readiness. It owns each create request, including the time between sending the request and receiving its ID. It tracks exact names, a random session label and an independent allocation label, and verifies both labels and the resource identity before deletion. A private close-on-exec lock and Linux parent relationship detect caller exit, even with inherited pipes. If available, `posix_setsid` also isolates the helper from terminal interrupts. Neither POSIX nor PCNTL extensions are required for ordinary use.
 
-After an interrupted create the helper reconciles the recorded name and labels, allowing 20 seconds for uncertain commits. It retries cleanup in dependency order for up to 35 seconds plus an in-flight operation. It never forces network or volume deletion. Shared resources still in use, a prolonged service outage, a commit beyond that window, helper death or host failure can leave resources behind. The helper has no persistent journal. Check the `org.testcontainers.php.session` and `org.testcontainers.php.allocation` labels and exact identities before any manual recovery.
+After an interrupted create, the helper attempts to reconcile the recorded name and labels. If that does not resolve the allocation, the session rejects further creates. At close or caller exit, the helper retries cleanup in dependency order for up to 35 seconds plus an in-flight operation. It does not treat an unconfirmed create or failed ownership check as success, and it never forces network or volume deletion. Shared resources still in use, a prolonged service outage, a commit beyond that window, helper death or host failure can leave resources behind. The helper has no persistent journal. Check the `org.testcontainers.php.session` and `org.testcontainers.php.allocation` labels and exact identities before any manual recovery.
 
 ### Supported operations and limits
 

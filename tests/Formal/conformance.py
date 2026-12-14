@@ -8,6 +8,7 @@ import socketserver
 import subprocess
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
@@ -15,6 +16,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = '/v5.4.2/libpod/'
 ID = 'c' * 64
+CONFIRM = {'networks': f"networks/{'a' * 64}/json", 'volumes': 'volumes/volume/exists'}
+INCOMPLETE = ('replacement', 'remounted', 'unknown', 'lookup', 'renamed')
 PROGRAM = r'''
 require 'vendor/autoload.php';
 use Testcontainers\ContainerClient\PodmanSession;
@@ -34,13 +37,34 @@ try {
     }
     fflush(STDOUT);
     if (fgets(STDIN) !== "go\n") { throw new RuntimeException('missing test release'); }
-    $s->createNetwork('network');
-    $s->createVolume('volume');
-    (new GenericContainer('busybox'))->withNetwork('network')->withVolume('volume','/data')->withName('box')->start();
+    $trial = getenv('TRIAL');
+    if (in_array($trial, ['pending', 'unknown'], true)) {
+        try {
+            $s->createNetwork('network');
+            throw new LogicException('uncertain create succeeded');
+        } catch (RuntimeException $e) {
+            if ($e->getCode() !== 1 || !str_contains($e->getMessage(), 'HTTP 503')) { throw $e; }
+        }
+        try {
+            $s->createVolume('volume');
+            throw new LogicException('second allocation admitted');
+        } catch (RuntimeException $e) {
+            if ($e->getCode() !== 1 || !str_contains($e->getMessage(), 'unresolved')) { throw $e; }
+        }
+    } elseif (in_array($trial, ['absent', 'lookup', 'renamed'], true)) {
+        $s->createContainer('box', []);
+    } else {
+        $s->createNetwork('network');
+        $s->createVolume('volume');
+        (new GenericContainer('busybox'))->withNetwork('network')->withVolume('volume','/data')->withName('box')->start();
+    }
     $s->close();
     $s->close();
     echo 'closed';
 } catch (Throwable $e) {
+    if (getenv('TRIAL') === 'remounted' && str_contains($e->getMessage(), 'changed during container creation')) {
+        try { $s->close(); } catch (RuntimeException $cleanup) { $e = $cleanup; }
+    }
     echo 'rejected: ', $e->getMessage(), "\n";
     exit(4);
 }
@@ -63,6 +87,10 @@ class Peer(socketserver.UnixStreamServer):
         self.objects = {}
         self.deleted = []
         self.stops = 0
+        self.inspects = 0
+        self.readbacks = 0
+        self.misses = set()
+        self.confirmations = []
         self.late = False
         self.failure = None
 
@@ -91,7 +119,10 @@ class Peer(socketserver.UnixStreamServer):
                     self.objects[kind] = {'name': 'network', 'labels': {}, 'id': 'b' * 64}
                     return 409, {}
                 obj = {'name': 'network', 'labels': labels, 'id': 'a' * 64}
-                self.objects[kind] = obj
+                if trial != 'unknown':
+                    self.objects[kind] = obj
+                if trial in ('pending', 'unknown'):
+                    return 503, {}
                 return 200, obj
             if kind == 'volumes':
                 obj = {'Name': 'volume', 'Labels': labels, 'CreatedAt': '2026-01-01T00:00:00Z'}
@@ -109,7 +140,37 @@ class Peer(socketserver.UnixStreamServer):
                 self.late = trial == 'late'
                 return None, None
             return 201, {'Id': ID}
+        if path == CONFIRM.get(kind):
+            require(method == 'GET', 'unexpected confirmation method')
+            present = kind in self.objects
+            probe = (kind, present)
+            self.confirmations.append(probe)
+            if present:
+                return (200, self.objects[kind]) if kind == 'networks' else (204, None)
+            if trial == 'negative' and self.confirmations.count(probe) == 1:
+                return 503, {}
+            return 404, {}
+        if tail == ['json']:
+            self.inspects += 1
+            if trial == 'negative' and 'containers' in self.deleted and kind in CONFIRM and kind not in self.misses:
+                self.misses.add(kind)
+                return 404, {}
+            if trial == 'pending' and self.inspects == 1:
+                return 404, {}
+            if trial in ('absent', 'lookup', 'renamed'):
+                require(key == ID, 'inspection without captured ID')
+                if self.inspects > 1:
+                    if trial == 'lookup':
+                        return 503, {}
+                    if trial == 'absent':
+                        self.objects.pop(kind, None)
+                    else:
+                        self.objects[kind]['Name'] = 'renamed'
         if kind not in self.objects:
+            if trial == 'readback' and kind == 'containers':
+                self.readbacks += 1
+                if self.readbacks == 1:
+                    return 503, {}
             return 404, {}
         obj = self.objects[kind]
         if tail == ['json']:
@@ -161,6 +222,7 @@ def run(peer):
         # Process loading and the helper handshake are not part of the allocation budget.
         require(select.select([proc.stdout], [], [], 60)[0], f'{trial}: PHP startup timed out: {peer.requests}')
         first = proc.stdout.readline().rstrip('\n')
+        started = time.monotonic()
         if first == 'ready' or first.isdecimal():
             proc.stdin.write('go\n')
             proc.stdin.flush()
@@ -185,18 +247,28 @@ def run(peer):
                 os.close(child)
             require(exited, 'unrelated child did not exit')
         else:
-            stdout, _ = proc.communicate(timeout=10)
+            stdout, _ = proc.communicate(timeout=45 if trial in INCOMPLETE else 10)
             if trial in ('version', 'rootful', 'helper'):
                 stdout = first + stdout
             else:
                 require(first == 'ready', f'{trial}: handshake failed: {first}')
-            if trial in ('version', 'rootful', 'helper', 'lost', 'late', 'conflict', 'remounted'):
+            if trial in INCOMPLETE:
+                require(proc.returncode == 4 and stdout.startswith('rejected: Podman cleanup incomplete:'),
+                        f'{trial}: expected incomplete drain: {stdout}')
+                require(peer.inspects > 2 and time.monotonic() - started >= 35, f'{trial}: premature drain failure')
+            elif trial in ('version', 'rootful', 'helper', 'lost', 'late', 'conflict'):
                 require(proc.returncode == 4 and stdout.startswith('rejected:'), f'expected failure: {stdout}')
             else:
                 require(proc.returncode == 0 and stdout == 'closed', f'expected success: {stdout}')
     require(peer.failure is None, peer.failure)
     if trial in ('rootful', 'version', 'helper'):
         require(all(p == 'info' for _, p in peer.requests) and not peer.objects, 'not fail-closed')
+    elif trial in ('pending', 'unknown'):
+        require([p for m, p in peer.requests if m == 'POST'] == ['networks/create'], 'second POST admitted')
+        require(peer.deleted == (['networks'] if trial == 'pending' else []) and not peer.objects, 'wrong compensation')
+    elif trial in ('absent', 'lookup', 'renamed'):
+        require(not peer.deleted and not peer.stops, 'mutation without positive ownership')
+        require(set(peer.objects) == (set() if trial == 'absent' else {'containers'}), 'wrong inspection outcome')
     elif trial == 'conflict':
         require(not peer.deleted and set(peer.objects) == {'networks'}, 'existing resource removed')
     elif trial == 'remounted':
@@ -207,16 +279,29 @@ def run(peer):
     else:
         require(peer.deleted == ['containers', 'networks', 'volumes'] and not peer.objects, 'effects missing or duplicated')
         require(peer.stops == (2 if trial == 'retry' else 1), 'incorrect retry count')
+        if trial == 'readback':
+            require(peer.readbacks == 2, 'missing verification after failed readback')
+        if trial == 'negative':
+            for kind in CONFIRM:
+                require([present for resource, present in peer.confirmations if resource == kind] == [True, False, False],
+                        f'{kind}: missing independent confirmation or retry: {peer.confirmations}')
     print('PASS', trial)
 
 
+def execute(case):
+    with tempfile.TemporaryDirectory() as tmp, Peer(tmp + '/api.sock', case) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        try:
+            run(server)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 if __name__ == '__main__':
-    for case in ('version', 'rootful', 'helper', 'normal', 'conflict', 'replacement', 'retry', 'lost', 'late', 'interrupted', 'remounted'):
-        with tempfile.TemporaryDirectory() as tmp, Peer(tmp + '/api.sock', case) as server:
-            thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
-            thread.start()
-            try:
-                run(server)
-            finally:
-                server.shutdown()
-                thread.join()
+    for case in ('version', 'rootful', 'helper', 'normal', 'conflict', 'retry', 'readback', 'negative', 'lost', 'late', 'interrupted', 'pending', 'absent'):
+        execute(case)
+    # Each persistent failure uses a separate peer and the real 35-second helper retry window.
+    for case in INCOMPLETE:
+        execute(case)

@@ -3,9 +3,13 @@
 declare(strict_types=1);
 
 use Testcontainers\Container\GenericContainer;
+use Testcontainers\Container\RuntimeState;
 use Testcontainers\Container\StartedGenericContainer;
+use Testcontainers\Container\StartedTestContainer;
 use Testcontainers\ContainerClient\PodmanSession;
 use Testcontainers\Exception\ContainerWaitingTimeoutException;
+use Testcontainers\Wait\WaitForExec;
+use Testcontainers\Wait\WaitForHealthCheck;
 use Testcontainers\Wait\WaitForHttp;
 use Testcontainers\Wait\WaitForLog;
 
@@ -30,6 +34,42 @@ function check(bool $ok, string $test): void
 function fixture(string $name, string $image = NGINX): GenericContainer
 {
     return (new GenericContainer($image))->withName($name)->withLabels(['php.acceptance' => $name]);
+}
+
+function readinessProbes(string $name): void
+{
+    $health = fixture("$name-health")
+        ->withHealthCheckCommand('test -f /tmp/ready && wget -qO- http://127.0.0.1/ >/dev/null', retries: 20)
+        ->withWait(new class (15000, 200) extends WaitForHealthCheck {
+            public function wait(StartedTestContainer $container): void
+            {
+                // Keep the health probe gated until the initial state has been observed.
+                check($container instanceof RuntimeState && $container->getHealthStatus() === 'starting', 'health starting');
+                $container->exec(['touch', '/tmp/ready']);
+                parent::wait($container);
+            }
+        })
+        ->start();
+    check($health instanceof RuntimeState && $health->getHealthStatus() === 'healthy', 'health wait reached healthy');
+    $health->stop();
+
+    $attempts = [];
+    $exec = fixture("$name-exec")->withWait(new WaitForExec(
+        ['sh', '-c', 'if test -f /tmp/probed; then printf ready; else touch /tmp/probed; printf pending; exit 17; fi'],
+        static function (?int $exit, string $output) use (&$attempts): bool {
+            $attempts[] = [$exit, $output];
+            return $exit === 0 && $output === 'ready';
+        }
+    ))->start();
+    check($attempts === [[17, 'pending'], [0, 'ready']], 'exec wait retried with matching exit codes and output');
+    $exec->stop();
+
+    try {
+        fixture("$name-exec-timeout")->withWait(new WaitForExec(['false'], timeout: 500, pollInterval: 100))->start();
+        check(false, 'nonzero exec should time out');
+    } catch (ContainerWaitingTimeoutException) {
+        check(true, 'nonzero exec readiness timeout');
+    }
 }
 
 function httpProbe(StartedGenericContainer $server): void
@@ -94,6 +134,7 @@ if (str_ends_with($name, '-live')) {
     check($peer->getExitCode() === 23, 'container exit 23');
     $peer->stop();
     httpProbe($server->restart());
+    readinessProbes($name);
     try {
         fixture("$name-failed")->withWait(new WaitForLog('never-ready', false, 500, 100))->start();
         check(false, 'wait should fail');

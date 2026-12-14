@@ -18,6 +18,19 @@ use Testcontainers\Utils\TarBuilder;
 class TarBuilderTest extends TestCase
 {
     private const TEST_CONTENT = 'hello world';
+    // Literal names on POSIX, but aliases or invalid filenames on Windows staging hosts.
+    private const POSIX_TARGETS = [
+        'stream' => 'data/file:stream',
+        'nested colon' => 'data/a:b',
+        'trailing dot' => 'data./file',
+        'trailing space' => 'data /file',
+        'final dot' => 'data/report.',
+        'final space' => 'data/report ',
+        'device' => 'data/COM1.txt',
+        'device alias' => 'LPT²',
+        'control' => "data\nfile",
+        'wildcard' => 'data/*',
+    ];
     private string $tempDir;
 
     protected function setUp(): void
@@ -108,6 +121,116 @@ class TarBuilderTest extends TestCase
         $this->assertSame('777', $perms, 'Expected file mode 0777');
     }
 
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function invalidTargets(): iterable
+    {
+        foreach (['addFile', 'addDirectory', 'addContent'] as $method) {
+            foreach ([
+                'current' => '.',
+                'parent' => '..',
+                'absolute parent component' => '/data/../file',
+                'relative dot component' => 'data/./file',
+                'empty component' => 'data//file',
+                'double root' => '//data',
+                'backslash' => 'data\\file',
+                'drive' => 'C:/data',
+                'drive relative' => 'C:data',
+                'drive after root' => '/C:/data',
+                'nul' => "data\0file",
+            ] + (PHP_OS_FAMILY === 'Windows' ? self::POSIX_TARGETS : []) as $case => $target) {
+                yield "$method $case" => [$method, $target];
+            }
+            if ($method !== 'addDirectory') {
+                yield "$method empty" => [$method, ''];
+                yield "$method root" => [$method, '/'];
+                yield "$method trailing separator" => [$method, 'data/'];
+            }
+        }
+    }
+
+    /**
+     * @dataProvider invalidTargets
+     */
+    public function testRejectsInvalidTargetBeforeStaging(string $method, string $target): void
+    {
+        $builder = new TarBuilder();
+        $this->expectException(InvalidArgumentException::class);
+        $builder->$method($method === 'addDirectory' ? __DIR__ : __FILE__, $target);
+    }
+
+    public function testAbsoluteAndRelativeTargetsShareArchiveNamespace(): void
+    {
+        $source = $this->tempDir . '/source';
+        mkdir($source . '/nested', 0o755, true);
+        file_put_contents($source . '/nested/item', self::TEST_CONTENT);
+        $archive = (new TarBuilder())
+            ->addDirectory($source, '/opt/config/', 0o750)
+            ->addFile($source . '/nested/item', '/opt/.config file', 0o640)
+            ->addContent('inline', '/opt/inline', 0o600)
+            ->addContent('relative', 'opt/0')
+            ->buildTarArchive();
+
+        $this->extractTar($archive, $this->tempDir);
+        $opt = $this->tempDir . '/opt';
+        $this->assertSame(self::TEST_CONTENT, file_get_contents($opt . '/config/nested/item'));
+        $this->assertSame(self::TEST_CONTENT, file_get_contents($opt . '/.config file'));
+        $this->assertSame('inline', file_get_contents($opt . '/inline'));
+        $this->assertSame('relative', file_get_contents($opt . '/0'));
+        $this->assertSame(0o750, fileperms($opt . '/config') & 0o777);
+        $this->assertSame(0o640, fileperms($opt . '/.config file') & 0o777);
+        $this->assertSame(0o600, fileperms($opt . '/inline') & 0o777);
+    }
+
+    public function testPosixStagingPreservesLiteralNames(): void
+    {
+        if (PHP_OS_FAMILY === 'Windows') {
+            self::markTestSkipped('Windows rejects these targets before staging.');
+        }
+
+        $source = $this->tempDir . '/source';
+        mkdir($source);
+        file_put_contents($source . '/NUL', self::TEST_CONTENT);
+        $builder = (new TarBuilder())
+            ->addDirectory($source, '/etc/config:local')
+            ->addFile($source . '/NUL', '/etc/aux.txt');
+        foreach (self::POSIX_TARGETS as $content => $target) {
+            $builder->addContent($content, $target);
+        }
+
+        $this->extractTar($builder->buildTarArchive(), $this->tempDir);
+        $this->assertSame(self::TEST_CONTENT, file_get_contents($this->tempDir . '/etc/config:local/NUL'));
+        $this->assertSame(self::TEST_CONTENT, file_get_contents($this->tempDir . '/etc/aux.txt'));
+        foreach (self::POSIX_TARGETS as $content => $target) {
+            $this->assertSame($content, file_get_contents($this->tempDir . '/' . $target));
+        }
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function directoryRoots(): iterable
+    {
+        yield 'absolute root' => ['/'];
+        yield 'legacy empty alias' => [''];
+    }
+
+    /**
+     * @dataProvider directoryRoots
+     */
+    public function testDirectoryCanTargetArchiveRoot(string $target): void
+    {
+        $source = $this->tempDir . '/source';
+        mkdir($source);
+        file_put_contents($source . '/item', self::TEST_CONTENT);
+        $archive = (new TarBuilder())->addDirectory($source, $target, 0o750)->buildTarArchive();
+
+        $this->extractTar($archive, $this->tempDir);
+        $this->assertSame(self::TEST_CONTENT, file_get_contents($this->tempDir . '/item'));
+        $this->assertSame(0o750, fileperms($this->tempDir) & 0o777);
+    }
+
     public function testShouldFailOnInvalidFilePath(): void
     {
         $tarBuilder = new TarBuilder();
@@ -182,6 +305,7 @@ class TarBuilderTest extends TestCase
         );
 
         exec($cmd, $output, $exitCode);
+        unlink($tarPath);
         if ($exitCode !== 0) {
             $errorText = implode("\n", $output);
             throw new RuntimeException("Failed to extract tar:\n{$errorText}");

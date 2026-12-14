@@ -68,6 +68,106 @@ final class LibpodTest extends TestCase
         new Libpod(__FILE__);
     }
 
+    public function testRejectsUntrustedSocketPathsBeforeConnecting(): void
+    {
+        $dir = sys_get_temp_dir() . '/tc-' . bin2hex(random_bytes(6));
+        mkdir($dir, 0o700);
+        $socket = "$dir/api.sock";
+        $server = stream_socket_server("unix://$socket", $code, $message, STREAM_SERVER_BIND);
+        self::assertIsResource($server);
+        try {
+            symlink($dir, "$dir/link");
+            symlink($socket, "$dir/alias");
+            chmod($socket, 0o600);
+            foreach (["$dir/link/api.sock", "$dir/alias", "$dir/./api.sock", "$dir//api.sock", "$dir/../api.sock"] as $path) {
+                self::assertUntrusted($path);
+            }
+            link($socket, "$dir/second");
+            try {
+                self::assertUntrusted($socket);
+            } finally {
+                unlink("$dir/second");
+            }
+            chmod($socket, 0o666);
+            self::assertUntrusted($socket);
+            chmod($socket, 0o600);
+            chmod($dir, 0o770);
+            self::assertUntrusted($socket);
+            chmod($dir, 0o777);
+            self::assertUntrusted($socket);
+        } finally {
+            chmod($dir, 0o700);
+            fclose($server);
+            unlink("$dir/link");
+            unlink("$dir/alias");
+            unlink($socket);
+            rmdir($dir);
+        }
+    }
+
+    private static function assertUntrusted(string $path): void
+    {
+        try {
+            new Libpod($path);
+            self::fail('Accepted an untrusted socket');
+        } catch (RuntimeException $error) {
+            self::assertStringContainsString('trusted absolute Podman Unix socket', $error->getMessage());
+        }
+    }
+
+    public function testPrivateSocketMetadataIsCheckedBeforeAndAfterRequests(): void
+    {
+        $dir = sys_get_temp_dir() . '/tc-' . bin2hex(random_bytes(6));
+        mkdir($dir, 0o700);
+        $socket = "$dir/api.sock";
+        $peer = <<<'PHP'
+            $server = stream_socket_server('unix://' . $argv[1]);
+            chmod($argv[1], 0660);
+            echo "ready\n";
+            $body = '{"version":{"Version":"5.4.2","APIVersion":"5.4.2","Os":"linux"},"host":{"security":{"rootless":true}}}';
+            for ($i = 0; $i < 2; ++$i) {
+                $client = stream_socket_accept($server, 5);
+                if (!$client) {
+                    exit(1);
+                }
+                while (($line = fgets($client)) !== false && $line !== "\r\n") {
+                    if (stripos($line, 'X-Registry-Auth:') === 0) {
+                        exit(2);
+                    }
+                }
+                if ($i === 1) {
+                    chmod($argv[1], 0600);
+                }
+                fwrite($client, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " . strlen($body) . "\r\n\r\n" . $body);
+                fclose($client);
+            }
+            PHP;
+        $process = proc_open([PHP_BINARY, '-r', $peer, $socket], [1 => ['pipe', 'w']], $pipes);
+        self::assertIsResource($process);
+        try {
+            self::assertSame("ready\n", fgets($pipes[1]));
+            $api = new Libpod($socket);
+            chmod($dir, 0o500);
+            try {
+                $api->request('POST', 'images/pull', [200], null, ['X-Registry-Auth: fixture']);
+                self::fail('Accepted changed directory metadata');
+            } catch (RuntimeException $error) {
+                self::assertStringContainsString('identity changed', $error->getMessage());
+            }
+            chmod($dir, 0o700);
+            $this->expectException(RuntimeException::class);
+            $this->expectExceptionMessage('identity changed');
+            $api->json('GET', 'info');
+        } finally {
+            chmod($dir, 0o700);
+            fclose($pipes[1]);
+            $status = proc_close($process);
+            unlink($socket);
+            rmdir($dir);
+            self::assertSame(0, $status);
+        }
+    }
+
     public function testNamesCannotEscapeResourcePath(): void
     {
         $this->expectException(RuntimeException::class);

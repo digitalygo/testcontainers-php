@@ -13,14 +13,15 @@ final class Libpod
     private const PREFIX = 'http://localhost/v5.4.2/libpod/';
     private const MAX_BYTES = 33554432;
 
+    /** @var list<list<int>> */
+    private readonly array $identity;
+
     public function __construct(public readonly string $socket)
     {
         if (PHP_OS_FAMILY !== 'Linux' || !defined('CURLOPT_UNIX_SOCKET_PATH')) {
             throw new RuntimeException('Native Podman requires Linux and Unix socket support in ext-curl');
         }
-        if (!preg_match('~^/(?!/)[^?#%\x00-\x1f]+$~D', $socket) || str_contains($socket, '/../') || @filetype($socket) !== 'socket') {
-            throw new RuntimeException('Expected an existing absolute Unix socket for Podman (check CONTAINER_HOST)');
-        }
+        $this->identity = $this->socketIdentity();
         $info = $this->json('GET', 'info');
         $version = self::map($info['version'] ?? null);
         $security = self::map(self::map($info['host'] ?? null)['security'] ?? null);
@@ -43,13 +44,71 @@ final class Libpod
         }
         $dir = getenv('XDG_RUNTIME_DIR');
         if ($dir === false || $dir === '') {
-            $status = @file_get_contents('/proc/self/status');
-            if (!$status || !preg_match('/^Uid:\s+\d+\s+(\d+)/m', $status, $matches)) {
-                throw new RuntimeException('Cannot determine effective user for rootless Podman');
-            }
-            $dir = '/run/user/' . $matches[1];
+            $dir = '/run/user/' . self::effectiveUid();
         }
         return rtrim($dir, '/') . '/podman/podman.sock';
+    }
+
+    private static function effectiveUid(): int
+    {
+        $status = @file_get_contents('/proc/self/status');
+        if (!$status || !preg_match('/^Uid:\s+\d+\s+(\d+)/m', $status, $matches)) {
+            throw new RuntimeException('Cannot determine effective user for rootless Podman');
+        }
+        return (int) $matches[1];
+    }
+
+    /** @return list<list<int>> */
+    private function socketIdentity(): array
+    {
+        $error = 'Expected a trusted absolute Podman Unix socket (check CONTAINER_HOST and directory permissions)';
+        if (strlen($this->socket) > 107 || !preg_match('~^/[^?#%\x00-\x1f]+$~D', $this->socket) || str_contains($this->socket, '//') || str_ends_with($this->socket, '/')) {
+            throw new RuntimeException($error);
+        }
+        $uid = self::effectiveUid();
+        $identity = [];
+        $private = $sticky = false;
+        $path = '';
+        clearstatcache(true);
+        foreach (explode('/', $this->socket) as $component) {
+            if ($component === '.' || $component === '..') {
+                throw new RuntimeException($error);
+            }
+            $path = rtrim($path, '/') . '/' . $component;
+            $stat = @lstat($path);
+            if (!$stat || !in_array($stat['uid'], [0, $uid], true)) {
+                throw new RuntimeException($error);
+            }
+            $mode = $stat['mode'];
+            $identity[] = [$stat['dev'], $stat['ino'], $stat['uid'], $stat['gid'], $mode];
+            if ($path === $this->socket) {
+                // A systemd user socket can be 0660 inside a private runtime directory.
+                $unsafeWrites = $private ? 0o002 : 0o022;
+                if (($mode & 0o170000) !== 0o140000 || $stat['uid'] !== $uid || $stat['nlink'] !== 1 || $sticky || ($mode & $unsafeWrites)) {
+                    throw new RuntimeException($error);
+                }
+                $identity[] = [$stat['ctime']];
+                break;
+            }
+            $ownedPrivate = $stat['uid'] === $uid && ($mode & 0o077) === 0;
+            if (($mode & 0o170000) !== 0o040000 || ($sticky && !$ownedPrivate)) {
+                throw new RuntimeException($error);
+            }
+            $private = $private || $ownedPrivate;
+            // Allow /tmp only when its next component is a caller-private directory.
+            $sticky = $stat['uid'] === 0 && ($mode & 0o1000) !== 0;
+            if (($mode & 0o022) && !$sticky) {
+                throw new RuntimeException($error);
+            }
+        }
+        return $identity;
+    }
+
+    private function checkSocket(): void
+    {
+        if ($this->socketIdentity() !== $this->identity) {
+            throw new RuntimeException('Podman Unix socket or directory identity changed');
+        }
     }
 
     /** @return array<string, mixed> */
@@ -127,7 +186,14 @@ final class Libpod
         if ($body !== null) {
             $options[CURLOPT_POSTFIELDS] = $body;
         }
-        if (!curl_setopt_array($curl, $options) || curl_exec($curl) === false) {
+        if (!curl_setopt_array($curl, $options)) {
+            throw new RuntimeException('Cannot configure Libpod transport');
+        }
+        // ext-curl connects by pathname, not by a verified peer descriptor.
+        $this->checkSocket();
+        $result = curl_exec($curl);
+        $this->checkSocket();
+        if ($result === false) {
             throw new RuntimeException("Libpod $method $path failed: " . curl_error($curl));
         }
         $status = curl_getinfo($curl, CURLINFO_RESPONSE_CODE);

@@ -35,15 +35,12 @@ class TarBuilder
         if (!is_file($source)) {
             throw new InvalidArgumentException("Invalid file path: {$source}");
         }
-        if (empty($target)) {
-            throw new InvalidArgumentException("Target path cannot be empty.");
-        }
         if ($mode !== null && ($mode < 0 || $mode > 0o777)) {
             throw new InvalidArgumentException("Invalid mode for file: {$mode}");
         }
         $this->files[] = [
             'source' => $source,
-            'target' => $target,
+            'target' => $this->archivePath($target),
             'mode'   => $mode,
         ];
         return $this;
@@ -56,7 +53,7 @@ class TarBuilder
     {
         $this->directories[] = [
             'source' => $source,
-            'target' => $target,
+            'target' => $this->archivePath($target, true),
             'mode'   => $mode,
         ];
         return $this;
@@ -69,7 +66,7 @@ class TarBuilder
     {
         $this->contents[] = [
             'content' => $content,
-            'target'  => $target,
+            'target'  => $this->archivePath($target),
             'mode'    => $mode,
         ];
         return $this;
@@ -82,17 +79,23 @@ class TarBuilder
      */
     public function buildTarArchive(): string
     {
-        $tempDir = $this->createTempDir();
+        // Keep the staging boundary private even when the archive root has a custom mode.
+        $workspace = $this->createTempDir();
+        try {
+            $tempDir = $workspace . '/root';
+            if (!mkdir($tempDir)) {
+                throw new RuntimeException('Failed to create archive root');
+            }
+            $this->copyFilesToLocalDir($tempDir, $this->files);
+            $this->copyDirectoriesToLocalDir($tempDir, $this->directories);
+            $this->createFilesFromContent($tempDir, $this->contents);
 
-        $this->copyFilesToLocalDir($tempDir, $this->files);
-        $this->copyDirectoriesToLocalDir($tempDir, $this->directories);
-        $this->createFilesFromContent($tempDir, $this->contents);
-
-        $tarFilePath = $this->createTempTarPath();
-        $this->runTarCommand($tarFilePath, $tempDir);
-        $this->removeDirectoryRecursively($tempDir);
-
-        return $tarFilePath;
+            $tarFilePath = $this->createTempTarPath();
+            $this->runTarCommand($tarFilePath, $tempDir);
+            return $tarFilePath;
+        } finally {
+            $this->removeDirectoryRecursively($workspace);
+        }
     }
 
     public function clear(): void
@@ -104,14 +107,8 @@ class TarBuilder
 
     private function createTempDir(): string
     {
-        $tmpDirName = tempnam(sys_get_temp_dir(), 'tc_files_');
-        if ($tmpDirName === false) {
-            throw new RuntimeException("Failed to create a temp file for tar data");
-        }
-        // tempnam() creates a file; remove it and create directory instead
-        unlink($tmpDirName);
-
-        if (!mkdir($tmpDirName) && !is_dir($tmpDirName)) {
+        $tmpDirName = sys_get_temp_dir() . '/tc_files_' . bin2hex(random_bytes(16));
+        if (!mkdir($tmpDirName, 0o700)) {
             throw new RuntimeException("Failed to create temp directory: {$tmpDirName}");
         }
 
@@ -173,8 +170,8 @@ class TarBuilder
             if (!$item instanceof SplFileInfo) {
                 continue;
             }
-            $path = $item->getRealPath();
-            if ($item->isDir()) {
+            $path = $item->getPathname();
+            if (!$item->isLink() && $item->isDir()) {
                 rmdir($path);
             } else {
                 unlink($path);
@@ -252,7 +249,9 @@ class TarBuilder
 
     private function copyDirectoryRecursively(string $sourceDir, string $destDir): void
     {
-        $this->ensureParentDir($destDir);
+        if (!is_dir($destDir) && !mkdir($destDir, 0o777, true)) {
+            throw new RuntimeException("Failed to create directory: $destDir");
+        }
 
         $innerIterator = new RecursiveDirectoryIterator($sourceDir, \FilesystemIterator::SKIP_DOTS);
 
@@ -267,6 +266,8 @@ class TarBuilder
                 continue;
             }
 
+            // SELF_FIRST visits and validates each parent before its children.
+            $this->validateComponent($item->getFilename());
             /** @var RecursiveDirectoryIterator $innerIterator */
             $innerIterator = $iterator->getInnerIterator();
             $subPathName = $innerIterator->getSubPathName();
@@ -285,9 +286,47 @@ class TarBuilder
         }
     }
 
+    private function archivePath(string $target, bool $directory = false): string
+    {
+        if ($directory && ($target === '' || $target === '/')) {
+            return '';
+        }
+        if (str_starts_with($target, '/')) {
+            $target = substr($target, 1);
+        }
+        if ($directory && str_ends_with($target, '/')) {
+            $target = substr($target, 0, -1);
+        }
+        if (preg_match('/^[a-zA-Z]:/', $target)) {
+            throw new InvalidArgumentException('Invalid archive drive prefix');
+        }
+        foreach (explode('/', $target) as $component) {
+            $this->validateComponent($component);
+        }
+        return $target;
+    }
+
+    private function validateComponent(string $component): void
+    {
+        if ($component === '' || $component === '.' || $component === '..'
+            || str_contains($component, "\0") || str_contains($component, '\\')) {
+            throw new InvalidArgumentException('Invalid archive path component');
+        }
+
+        // Only Windows staging interprets these names as aliases, streams or devices.
+        if (PHP_OS_FAMILY !== 'Windows') {
+            return;
+        }
+        if (rtrim($component, '. ') !== $component
+            || preg_match('/[\x00-\x1f\\\\:<>"|?*]/', $component)
+            || preg_match('/^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/iu', $component) !== 0) {
+            throw new InvalidArgumentException('Invalid archive path component');
+        }
+    }
+
     private function makeDestPath(string $tempDir, string $target): string
     {
-        return rtrim($tempDir, '/') . '/' . ltrim($target, '/');
+        return $tempDir . '/' . $target;
     }
 
     private function ensureParentDir(string $path): void

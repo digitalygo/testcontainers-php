@@ -15,6 +15,8 @@ final class Lifecycle
     private bool $ready = false;
     private bool $closing = false;
     private bool $closed = false;
+    private bool $incomplete = false;
+    private bool $refused = false;
     private int $failures = 0;
     private ?string $pending = null;
 
@@ -25,15 +27,26 @@ final class Lifecycle
     /** @var array<string,true> successful DELETE effects */
     private array $removed = [];
 
+    private function unresolved(): ?string
+    {
+        foreach ($this->journal as $kind => $status) {
+            if ($status === 'unknown' || $status === 'unverified') {
+                return $kind;
+            }
+        }
+        return null;
+    }
+
     /** @return iterable<string,self> */
     public function next(): iterable
     {
-        if ($this->closed) {
+        if ($this->closed || $this->incomplete) {
             return;
         }
         if (!$this->closing) {
             $next = clone $this;
             $next->closing = true;
+            $next->refused = false;
             yield 'parent dies or closes' => $next;
         }
         if (!$this->ready && !$this->closing) {
@@ -42,8 +55,13 @@ final class Lifecycle
             yield 'helper ready' => $next;
         }
         foreach ($this->journal as $kind => $identity) {
-            if ($identity === 'original' && ($this->engine[$kind] ?? null) === 'ours') {
-                foreach (['foreign', 'same labels new id', 'absent'] as $replacement) {
+            if ($identity === 'unknown' && $this->engine[$kind] === 'absent') {
+                $next = clone $this;
+                $next->engine[$kind] = 'ours';
+                yield "late POST $kind becomes visible" => $next;
+            }
+            if (in_array($identity, ['original', 'unverified'], true) && $this->engine[$kind] === 'ours') {
+                foreach (['foreign', 'same labels new id', 'renamed', 'absent'] as $replacement) {
                     $next = clone $this;
                     $next->engine[$kind] = $replacement;
                     yield "$kind replaced: $replacement" => $next;
@@ -59,22 +77,31 @@ final class Lifecycle
                     yield "POST $kind: $outcome" => $next;
                 }
             } else {
-                foreach (['reply', 'lost reply'] as $outcome) {
+                $results = match ($this->engine[$kind]) {
+                    'ours' => ['original', 'unverified', 'unknown'],
+                    'foreign' => ['conflict', 'unknown'],
+                    default => ['unknown'],
+                };
+                foreach ($results as $outcome) {
                     $next = clone $this;
                     $next->pending = null;
-                    if ($outcome === 'reply' && $this->engine[$kind] === 'ours') {
-                        $next->journal[$kind] = 'original';
+                    if ($outcome === 'conflict') {
+                        unset($next->journal[$kind]);
                     } else {
-                        // Fail the call. Reconcile this intent before another allocation or final drain.
-                        $next->journal[$kind] = 'unknown';
+                        $next->journal[$kind] = $outcome;
                     }
                     yield "$kind $outcome" => $next;
                 }
             }
             return;
         }
-        $unknown = array_search('unknown', $this->journal, true);
-        if ($this->ready && !$this->closing && $unknown === false) {
+        $unknown = $this->unresolved();
+        if ($unknown !== null && !$this->closing && !$this->refused) {
+            $next = clone $this;
+            $next->refused = true;
+            yield 'compensation inconclusive, refuse another allocation' => $next;
+        }
+        if ($this->ready && !$this->closing && $unknown === null) {
             foreach (self::ORDER as $kind) {
                 if (isset($this->engine[$kind])) {
                     continue;
@@ -94,24 +121,49 @@ final class Lifecycle
             if (!isset($this->journal[$kind])) {
                 continue;
             }
-            if (!$this->closing && $kind !== $unknown && $kind !== 'container') {
+            if (!$this->closing && $kind !== ($this->refused ? 'container' : ($unknown ?? 'container'))) {
                 continue;
             }
             if ($this->failures < self::RETRIES) {
                 $next = clone $this;
                 ++$next->failures;
                 yield "transient failure $kind" => $next;
+                if ($kind !== 'container' && $this->journal[$kind] !== 'unknown') {
+                    yield "name miss $kind, confirmation positive or inconclusive" => $next;
+                }
             }
-            $next = clone $this;
-            $labelsMatch = in_array($this->engine[$kind], ['ours', 'same labels new id'], true);
-            $idMatches = $this->journal[$kind] === 'unknown' || $this->engine[$kind] !== 'same labels new id';
-            if ($labelsMatch && $idMatches) {
-                $next->removed[$kind] = true;
-                $next->engine[$kind] = 'absent';
+            $object = $this->engine[$kind];
+            // Absent means a full-ID miss or corroborated dependency absence, not a name miss alone.
+            $absent = $object === 'absent' && $this->journal[$kind] !== 'unknown';
+            if ($this->closing) {
+                // Persistent lookup failure, ownership uncertainty or an unobservable POST exhausts the drain.
+                $next = clone $this;
+                $next->incomplete = true;
+                yield "deadline with unresolved $kind" => $next;
             }
-            unset($next->journal[$kind]);
-            yield "reconcile $kind" => $next;
-            break;
+            if ($object === 'ours' || $absent) {
+                $next = clone $this;
+                if (!$absent) {
+                    $next->removed[$kind] = true;
+                    $next->engine[$kind] = 'absent';
+                }
+                if (!$absent && $this->failures < self::RETRIES) {
+                    $retry = clone $next;
+                    ++$retry->failures;
+                    if ($retry->journal[$kind] === 'unknown') {
+                        $retry->journal[$kind] = 'unverified';
+                    }
+                    yield "DELETE $kind committed, readback failed" => $retry;
+                }
+                unset($next->journal[$kind]);
+                if ($kind === $unknown) {
+                    $next->refused = false;
+                }
+                yield "reconcile $kind" => $next;
+            }
+            if ($kind === 'container') {
+                break;
+            }
         }
     }
 
@@ -120,8 +172,20 @@ final class Lifecycle
         if (!$this->ready && ($this->engine || $this->journal)) {
             throw new LogicException('Allocation before readiness');
         }
-        if ($previous->closing && array_diff_key($this->journal, $previous->journal)) {
-            throw new LogicException('New intent during teardown');
+        if (($previous->closing || $previous->unresolved() !== null || $previous->pending !== null)
+            && array_diff_key($this->journal, $previous->journal)) {
+            throw new LogicException('New intent during teardown or unresolved creation');
+        }
+        foreach (array_diff_key($previous->journal, $this->journal) as $kind => $status) {
+            $rejected = $status === 'intent' && $this->engine[$kind] === 'foreign';
+            $knownAbsent = $status !== 'unknown' && $status !== 'intent' && $previous->engine[$kind] === 'absent';
+            $deleted = isset($this->removed[$kind]) && !isset($previous->removed[$kind]);
+            if (!$rejected && !$knownAbsent && !$deleted) {
+                throw new LogicException('Retired intent without evidence');
+            }
+        }
+        if ($this->incomplete && (!$this->closing || !$this->journal || $this->closed || $this->journal !== $previous->journal)) {
+            throw new LogicException('Invalid deadline acknowledgement');
         }
         foreach ($this->engine as $kind => $object) {
             if ($object === 'ours' && !isset($this->journal[$kind])) {
@@ -165,7 +229,7 @@ final class Lifecycle
             }
             $state->explore($visited, $edges, [...$trace, $action]);
         }
-        if ($terminal !== $this->closed) {
+        if ($terminal !== ($this->closed || $this->incomplete)) {
             throw new LogicException('Deadlock: ' . implode(' -> ', $trace));
         }
         $visited[$key] = true;
