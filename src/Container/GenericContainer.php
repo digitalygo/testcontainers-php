@@ -18,6 +18,8 @@ use Docker\Stream\CreateImageStream;
 use InvalidArgumentException;
 use RuntimeException;
 use Testcontainers\ContainerClient\DockerContainerClient;
+use Testcontainers\ContainerClient\Podman\Allocation;
+use Testcontainers\ContainerClient\PodmanSession;
 use Testcontainers\Utils\DockerImageName;
 use Testcontainers\Utils\PortGenerator\PortGenerator;
 use Testcontainers\Utils\PortGenerator\RandomUniquePortGenerator;
@@ -30,6 +32,9 @@ use Testcontainers\Utils\DockerAuthConfig;
 class GenericContainer implements TestContainer
 {
     protected Docker $dockerClient;
+
+    private readonly bool $nativePodman;
+    private ?PodmanSession $podman = null;
 
     protected string $image;
 
@@ -118,7 +123,10 @@ class GenericContainer implements TestContainer
         DockerImageName::parse($image)->assertValid();
 
         $this->image = $image;
-        $this->dockerClient = DockerContainerClient::getDockerClient();
+        $this->nativePodman = getenv('TESTCONTAINERS_PROVIDER') === 'podman';
+        if (!$this->nativePodman) {
+            $this->dockerClient = DockerContainerClient::getDockerClient();
+        }
         $this->waitStrategy = new WaitForContainer();
         $this->portGenerator = $this->defaultPortGenerator = new RandomUniquePortGenerator();
     }
@@ -237,6 +245,18 @@ class GenericContainer implements TestContainer
         return $this;
     }
 
+    public function withVolume(string $name, string $containerPath): static
+    {
+        Allocation::validateName($name);
+        $mount = new Mount();
+        $mount->setType('volume');
+        $mount->setSource($name);
+        $mount->setTarget($containerPath);
+        $this->mounts[] = $mount;
+
+        return $this;
+    }
+
     public function withTmpfs(string $containerPath, string $options = 'rw,noexec'): static
     {
         $this->tmpfs[$containerPath] = $options;
@@ -332,6 +352,12 @@ class GenericContainer implements TestContainer
 
     public function start(): StartedGenericContainer
     {
+        if ($this->nativePodman !== (getenv('TESTCONTAINERS_PROVIDER') === 'podman')) {
+            throw new RuntimeException('Runtime changed after container configuration; construct a new GenericContainer');
+        }
+        if ($this->nativePodman) {
+            return $this->startPodman();
+        }
         $this->startAttempts++;
         $containerConfig = $this->createContainerConfig();
         $queryParameters = [];
@@ -362,6 +388,86 @@ class GenericContainer implements TestContainer
         $this->waitStrategy->wait($startedContainer);
 
         return $startedContainer;
+    }
+
+    private function startPodman(): StartedGenericContainer
+    {
+        if ($this->isPrivileged) {
+            throw new RuntimeException('Privileged containers are unsupported by the rootless Podman provider');
+        }
+        $this->podman = $session = PodmanSession::getInstance();
+        $api = $session->client();
+        $spec = array_filter([
+            'image' => $api->ensureImage($this->image),
+            'image_volume_mode' => 'ignore',
+            'command' => $this->command,
+            'entrypoint' => $this->entryPoint !== null ? [$this->entryPoint] : null,
+            'env' => $this->env,
+            'labels' => $this->labels,
+            'hostname' => $this->hostname,
+            'user' => $this->user,
+            'work_dir' => $this->workingDir,
+            'remove' => $this->autoRemove,
+        ], static fn ($value) => $value !== null && $value !== []);
+        if ($this->healthConfig !== null) {
+            $spec['healthconfig'] = [
+                'Test' => $this->healthConfig->getTest(),
+                'Interval' => $this->healthConfig->getInterval(),
+                'Timeout' => $this->healthConfig->getTimeout(),
+                'Retries' => $this->healthConfig->getRetries(),
+                'StartPeriod' => $this->healthConfig->getStartPeriod(),
+            ];
+        }
+        foreach ($this->exposedPorts as $port) {
+            [$number, $protocol] = explode('/', $port);
+            $spec['portmappings'][] = [
+                'container_port' => (int) $number,
+                'host_ip' => '127.0.0.1',
+                'host_port' => $this->useCustomPortGenerator || $this->portGenerator !== $this->defaultPortGenerator ? $this->portGenerator->generatePort() : 0,
+                'protocol' => $protocol,
+            ];
+        }
+        $volumes = [];
+        foreach ($this->mounts as $mount) {
+            $source = $mount->getSource() ?? '';
+            if ($mount->getType() === 'volume') {
+                $volumes[$source] ??= $api->volumeIdentity($source);
+                $spec['volumes'][] = ['Name' => $source, 'Dest' => $mount->getTarget()];
+            } else {
+                $spec['mounts'][] = ['type' => 'bind', 'source' => $source, 'destination' => $mount->getTarget(), 'options' => ['rbind', 'rw']];
+            }
+        }
+        foreach ($this->tmpfs as $target => $options) {
+            $spec['mounts'][] = ['type' => 'tmpfs', 'source' => 'tmpfs', 'destination' => $target, 'options' => explode(',', $options)];
+        }
+        if ($this->networkName !== null) {
+            Allocation::validateName($this->networkName);
+            $spec['netns'] = ['nsmode' => 'bridge'];
+            $spec['networks'] = [$this->networkName => ['aliases' => $this->aliases]];
+        }
+        $this->id = $session->createContainer($this->name, $spec);
+        try {
+            // Libpod 5.4.2 can recreate a missing volume during POST. Never start or copy into its replacement.
+            foreach ($volumes as $source => $createdAt) {
+                if ($api->volumeIdentity((string) $source) !== $createdAt) {
+                    throw new RuntimeException("Podman volume $source changed during container creation");
+                }
+            }
+            if ($this->filesToCopy !== [] || $this->directoriesToCopy !== [] || $this->contentsToCopy !== []) {
+                $this->copyToContainer();
+            }
+            $api->request('POST', "containers/$this->id/start", [204]);
+            $container = new StartedPodmanContainer($this->id, $session);
+            $this->waitStrategy->wait($container);
+            return $container;
+        } catch (\Throwable $failure) {
+            try {
+                $session->stop($this->id);
+            } catch (\Throwable) {
+                // The cleanup helper retains the allocation for retry at session end.
+            }
+            throw $failure;
+        }
     }
 
     /**
@@ -396,6 +502,20 @@ class GenericContainer implements TestContainer
 
         if (!is_file($tarFilePath)) {
             throw new RuntimeException("Tar file does not exist at: $tarFilePath");
+        }
+
+        if ($this->podman !== null) {
+            try {
+                $archive = file_get_contents($tarFilePath, false, null, 0, 33554433);
+                if ($archive === false || strlen($archive) > 33554432) {
+                    throw new RuntimeException('Cannot read Podman archive or archive exceeds 32 MiB');
+                }
+                $query = http_build_query(compact('noOverwriteDirNonDir', 'copyUIDGID') + ['path' => $containerPath]);
+                $this->podman->client()->request('PUT', "containers/$this->id/archive?$query", [200], $archive);
+            } finally {
+                unlink($tarFilePath);
+            }
+            return;
         }
 
         $handle = fopen($tarFilePath, 'rb');

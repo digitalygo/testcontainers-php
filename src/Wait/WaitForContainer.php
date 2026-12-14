@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Testcontainers\Wait;
 
 use Docker\API\Model\ContainersIdJsonGetResponse200;
+use Testcontainers\Container\RuntimeState;
 use Testcontainers\Container\StartedTestContainer;
 use Testcontainers\Exception\ContainerNotReadyException;
 
@@ -26,11 +27,14 @@ class WaitForContainer extends BaseWaitStrategy
                 throw new ContainerNotReadyException($id);
             }
 
-            /** @var ContainersIdJsonGetResponse200 | null $containerInspect */
-            $containerInspect = $container->getClient()->containerInspect($id);
-            $containerStatus = $containerInspect?->getState()?->getStatus();
-
-            if ($containerStatus === 'running') {
+            if ($container instanceof RuntimeState) {
+                $running = $container->isRunning();
+            } else {
+                /** @var ContainersIdJsonGetResponse200 | null $containerInspect */
+                $containerInspect = $container->getClient()->containerInspect($id);
+                $running = $containerInspect?->getState()?->getStatus() === 'running';
+            }
+            if ($running) {
                 return;
             }
 

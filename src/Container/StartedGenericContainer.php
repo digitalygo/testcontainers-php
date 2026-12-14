@@ -30,7 +30,9 @@ class StartedGenericContainer implements StartedTestContainer
 
     public function __construct(protected readonly string $id, ?Docker $dockerClient = null)
     {
-        $this->dockerClient = $dockerClient ?? DockerContainerClient::getDockerClient();
+        if (!$this instanceof StartedPodmanContainer) {
+            $this->dockerClient = $dockerClient ?? DockerContainerClient::getDockerClient();
+        }
     }
 
     public function getId(): string
@@ -41,6 +43,24 @@ class StartedGenericContainer implements StartedTestContainer
     public function getLastExecId(): ?string
     {
         return $this->lastExecId;
+    }
+
+    public function getLastExecExitCode(): ?int
+    {
+        if ($this->lastExecId === null) {
+            return null;
+        }
+        /** @var \Docker\API\Model\ExecIdJsonGetResponse200|null $exec */
+        $exec = $this->dockerClient->execInspect($this->lastExecId);
+        return $exec?->getRunning() ? null : $exec?->getExitCode();
+    }
+
+    public function getExitCode(): ?int
+    {
+        /** @var ContainersIdJsonGetResponse200|null $inspect */
+        $inspect = $this->dockerClient->containerInspect($this->id);
+        $state = $inspect?->getState();
+        return $state?->getRunning() ? null : $state?->getExitCode();
     }
 
     public function getClient(): Docker

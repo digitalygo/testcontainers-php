@@ -42,6 +42,9 @@ class DockerContainerClient
      */
     public static function getDockerClient(): DockerClient
     {
+        if (getenv('TESTCONTAINERS_PROVIDER') === 'podman') {
+            throw new \RuntimeException('Docker clients are unsupported in native Podman mode');
+        }
         if (self::$dockerClient === null) {
             $version = static::resolveVersion();
 

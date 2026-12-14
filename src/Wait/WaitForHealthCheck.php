@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Testcontainers\Wait;
 
 use Docker\API\Model\ContainersIdJsonGetResponse200;
+use Testcontainers\Container\RuntimeState;
 use Testcontainers\Container\StartedTestContainer;
 use Testcontainers\Exception\ContainerStateException;
 use Testcontainers\Exception\ContainerWaitingTimeoutException;
@@ -34,37 +35,31 @@ class WaitForHealthCheck extends BaseWaitStrategy
                 throw new ContainerWaitingTimeoutException($container->getId());
             }
 
-            /** @var ContainersIdJsonGetResponse200|null $containerInspect */
-            $containerInspect = $container->getClient()->containerInspect($container->getId());
-
-            $containerState = $containerInspect?->getState();
-
-            if ($containerState !== null) {
-                $health = $containerState->getHealth();
-
-                if ($health !== null) {
-                    $status = $health->getStatus();
-
-                    switch ($status) {
-                        case 'healthy':
-                            return; // Container is healthy
-                        case 'starting':
-                            // Health check is still in progress; continue waiting
-                            break;
-                        case 'unhealthy':
-                            throw new HealthCheckFailedException($container->getId());
-                        case 'none':
-                            throw new HealthCheckNotConfiguredException($container->getId());
-                        default:
-                            throw new UnknownHealthStatusException($container->getId(), (string)$status);
-                    }
-                } else {
-                    // Health is null; treat as 'none' status
-                    throw new HealthCheckNotConfiguredException($container->getId());
-                }
+            if ($container instanceof RuntimeState) {
+                $status = $container->getHealthStatus();
             } else {
-                // Container state is null
-                throw new ContainerStateException($container->getId());
+                /** @var ContainersIdJsonGetResponse200|null $containerInspect */
+                $containerInspect = $container->getClient()->containerInspect($container->getId());
+                $containerState = $containerInspect?->getState();
+                if ($containerState === null) {
+                    throw new ContainerStateException($container->getId());
+                }
+                $health = $containerState->getHealth();
+                $status = $health === null ? 'none' : $health->getStatus();
+            }
+
+            switch ($status) {
+                case 'healthy':
+                    return; // Container is healthy
+                case 'starting':
+                    // Health check is still in progress; continue waiting
+                    break;
+                case 'unhealthy':
+                    throw new HealthCheckFailedException($container->getId());
+                case 'none':
+                    throw new HealthCheckNotConfiguredException($container->getId());
+                default:
+                    throw new UnknownHealthStatusException($container->getId(), (string)$status);
             }
 
             usleep($this->pollInterval * 1000);

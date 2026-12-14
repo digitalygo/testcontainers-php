@@ -6,6 +6,7 @@ namespace Testcontainers\Wait;
 
 use Closure;
 use Docker\API\Model\ExecIdJsonGetResponse200;
+use Testcontainers\Container\RuntimeState;
 use Testcontainers\Container\StartedTestContainer;
 use Testcontainers\Exception\ContainerWaitingTimeoutException;
 
@@ -40,9 +41,13 @@ class WaitForExec extends BaseWaitStrategy
             $contents = $container->exec($this->command);
 
             // Inspect the exec to check the exit code
-            /** @var ExecIdJsonGetResponse200 | null $execInspect */
-            $execInspect = $container->getClient()->execInspect($container->getLastExecId() ?? '');
-            $exitCode = $execInspect?->getExitCode();
+            if ($container instanceof RuntimeState) {
+                $exitCode = $container->getLastExecExitCode();
+            } else {
+                /** @var ExecIdJsonGetResponse200 | null $execInspect */
+                $execInspect = $container->getClient()->execInspect($container->getLastExecId() ?? '');
+                $exitCode = $execInspect?->getExitCode();
+            }
 
             // If a custom check function is provided, use it to validate the command output
             if ($this->checkFunction !== null) {
