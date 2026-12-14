@@ -136,8 +136,12 @@ final class PodmanSession
         if ($this->busy) {
             throw new RuntimeException('A Podman session command is already pending');
         }
-        $name ??= 'tc-php-' . bin2hex(random_bytes(16));
-        Allocation::validateName($name);
+        if ($name === null && $kind === 'containers') {
+            $name = 'tc-php-' . bin2hex(random_bytes(16));
+        }
+        if ($name !== null) {
+            Allocation::validateName($name);
+        }
         $line = json_encode(compact('kind', 'name', 'spec'), JSON_THROW_ON_ERROR) . "\n";
         if (strlen($line) > 8388608) {
             throw new RuntimeException('Podman allocation request exceeds 8 MiB');
@@ -154,6 +158,10 @@ final class PodmanSession
                     usleep(10000);
                 }
                 $line = substr($line, $sent);
+            }
+            // At most three POSTs, verification and four compensation calls at 20 seconds each.
+            if ($name === null && in_array($kind, ['networks', 'volumes'], true)) {
+                return $this->receive(165);
             }
             return $this->receive($kind === 'close' ? 100 : 85);
         } catch (\Throwable $e) {

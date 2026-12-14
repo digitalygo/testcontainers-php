@@ -236,6 +236,176 @@ final class Lifecycle
     }
 }
 
+/** Refine a network/volume slot up to its handoff to Lifecycle reconciliation. */
+final class Factory
+{
+    private const LIMIT = 3;
+    private int $attempt = 0;
+    private bool $alive = true;
+    private string $phase = 'admit';
+    private ?int $intent = null;
+    /** @var list<int> symbolic names with independent allocation labels */
+    private array $rejected = [];
+
+    public function __construct(private bool $automatic)
+    {
+    }
+
+    /** @return iterable<string,self> */
+    private function next(): iterable
+    {
+        if ($this->phase === 'admit') {
+            if (!$this->alive) {
+                return;
+            }
+            $dead = clone $this;
+            $dead->alive = false;
+            yield 'detect loss' => $dead;
+            $next = clone $this;
+            $next->intent = ++$next->attempt;
+            $next->phase = 'posted';
+            yield 'record fresh intent and POST' => $next;
+        } elseif ($this->phase === 'posted') {
+            if ($this->alive) {
+                $dead = clone $this;
+                $dead->alive = false;
+                yield 'death during POST' => $dead;
+            }
+            foreach (['conflict', 'unknown', 'unverified', 'original'] as $result) {
+                $next = clone $this;
+                $next->phase = $result;
+                if ($result === 'conflict') {
+                    $next->rejected[] = $this->attempt;
+                    $next->intent = null;
+                    if ($this->automatic && $this->attempt < self::LIMIT) {
+                        $next->phase = 'admit';
+                    }
+                }
+                yield $result => $next;
+            }
+        }
+    }
+
+    public function explore(int &$states, int &$edges): void
+    {
+        ++$states;
+        $terminal = true;
+        foreach ($this->next() as $input => $next) {
+            $terminal = false;
+            ++$edges;
+            if ($next->attempt > ($this->automatic ? self::LIMIT : 1)
+                || ($next->attempt !== $this->attempt && (!$this->alive || $this->intent !== null
+                    || count($this->rejected) !== $this->attempt || $next->intent !== $this->attempt + 1))) {
+                throw new LogicException("Invalid retry on $input after $this->attempt attempts");
+            }
+            if (($input === 'conflict') !== (count($next->rejected) > count($this->rejected))
+                || ($next->intent !== null && in_array($next->intent, $next->rejected, true))
+                || ($this->intent !== null && $input !== 'conflict' && $next->intent !== $this->intent)) {
+                throw new LogicException("Lost intent or adopted collision on $input");
+            }
+            $next->explore($states, $edges);
+        }
+        if ($terminal && ($this->phase === 'posted' || ($this->phase === 'admit' && $this->alive)
+            || ($this->phase === 'conflict' && $this->automatic && $this->attempt < self::LIMIT))) {
+            throw new LogicException("Premature termination at $this->phase");
+        }
+    }
+}
+
+/** Refine the Lifecycle volume slot after identity capture, including compensation. */
+final class VolumeRemoval
+{
+    private int $passes = 0;
+    private int $sent = 0;
+    private int $rejected = 0;
+    private bool $present = true;
+    private bool $passive = false;
+    private string $phase = 'inspect';
+
+    /** @return iterable<string,self> */
+    private function next(): iterable
+    {
+        if ($this->phase === 'inspect') {
+            $deadline = clone $this;
+            $deadline->phase = 'incomplete';
+            yield 'deadline' => $deadline;
+            if ($this->passes === 4) {
+                return;
+            }
+            $next = clone $this;
+            ++$next->passes;
+            yield 'inconclusive lookup or confirmation' => $next;
+            if (!$this->present) {
+                $closed = clone $next;
+                $closed->phase = 'closed';
+                yield 'inspect and exists both absent' => $closed;
+            } else {
+                $owned = clone $next;
+                if (!$this->passive) {
+                    $owned->phase = 'verified';
+                }
+                yield 'exact owned object seen' => $owned;
+                if ($this->sent > $this->rejected) {
+                    $late = clone $this;
+                    $late->present = false;
+                    yield 'late DELETE effect' => $late;
+                }
+            }
+        } elseif ($this->phase === 'verified') {
+            $next = clone $this;
+            ++$next->sent;
+            $next->passive = true;
+            $next->phase = 'sent';
+            yield 'send DELETE' => $next;
+        } elseif ($this->phase === 'sent') {
+            foreach (['in use', 'ambiguous', 'committed'] as $reply) {
+                $next = clone $this;
+                $next->phase = 'inspect';
+                if ($reply === 'in use') {
+                    ++$next->rejected;
+                    $next->passive = false;
+                } elseif ($reply === 'committed') {
+                    $next->present = false;
+                }
+                yield $reply => $next;
+            }
+        }
+    }
+
+    public function explore(int &$states, int &$edges, string $trace = ''): void
+    {
+        ++$states;
+        $terminal = true;
+        foreach ($this->next() as $input => $next) {
+            ++$edges;
+            $terminal = false;
+            $path = "$trace -> $input";
+            // A second outstanding name lookup could resolve to the independent prefix control.
+            if ($next->sent !== $this->sent && ($this->phase !== 'verified' || !$this->present || $this->sent !== $this->rejected)) {
+                throw new LogicException("Unsafe name DELETE: $path");
+            }
+            if (($next->rejected !== $this->rejected) !== ($input === 'in use')
+                || ($next->phase === 'closed' && ($this->present || $input !== 'inspect and exists both absent'))) {
+                throw new LogicException("Unjustified retry or retirement: $path");
+            }
+            $next->explore($states, $edges, $path);
+        }
+        if ($terminal !== in_array($this->phase, ['closed', 'incomplete'], true)) {
+            throw new LogicException("Invalid removal termination: $trace");
+        }
+    }
+}
+
+$volumeStates = $volumeEdges = 0;
+(new VolumeRemoval())->explore($volumeStates, $volumeEdges);
+printf("PASS volume removal %d states, %d transitions\n", $volumeStates, $volumeEdges);
+
+$factoryStates = $factoryEdges = 0;
+foreach ([true, false] as $automatic) {
+    (new Factory($automatic))->explore($factoryStates, $factoryEdges);
+}
+printf("PASS factory %d states, %d transitions\n", $factoryStates, $factoryEdges);
+
 $visited = [];
 $edges = 0;
 (new Lifecycle())->explore($visited, $edges);

@@ -76,7 +76,7 @@ final class StartedPodmanContainer extends StartedGenericContainer implements Ru
             $reply = $api->json('POST', "containers/$this->id/exec", ['Cmd' => $command, 'AttachStdout' => true, 'AttachStderr' => true], 201);
             $id = $this->lastExecId = Libpod::id($reply['Id'] ?? null);
             // No Upgrade header: 5.4.2 hijacks with HTTP 200, framed output, and EOF.
-            $output = Libpod::frames($api->request('POST', "exec/$id/start", [200], '{"Detach":false,"Tty":false}', [], 60));
+            $output = Libpod::frames($api->request('POST', "exec/$id/start", [200], '{"Detach":false,"Tty":false}', timeout: 60));
             for ($attempt = 0; $attempt < 10; ++$attempt) {
                 $status = $api->json('GET', "exec/$id/json");
                 if (($status['Running'] ?? null) === false && is_int($status['ExitCode'] ?? null)) {

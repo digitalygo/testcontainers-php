@@ -12,6 +12,7 @@ final class Libpod
 {
     private const PREFIX = 'http://localhost/v5.4.2/libpod/';
     private const MAX_BYTES = 33554432;
+    private const PULL_HINT = 'Check registry access and configure credentials for the rootless Podman service, not the PHP process.';
 
     /** @var list<list<int>> */
     private readonly array $identity;
@@ -153,11 +154,8 @@ final class Libpod
         return self::map(json_decode($this->request($method, $path, [$status], $body), true, 64, JSON_THROW_ON_ERROR));
     }
 
-    /**
-     * @param list<int> $expected
-     * @param list<string> $headers
-     */
-    public function request(string $method, string $path, array $expected, ?string $body = null, array $headers = [], int $timeout = 20): string
+    /** @param list<int> $expected */
+    public function request(string $method, string $path, array $expected, ?string $body = null, int $timeout = 20): string
     {
         if (preg_match('~(?:^|/)\.\.(?:/|$|\?)~', rawurldecode($path)) || str_starts_with($path, '/') || $timeout < 1) {
             throw new RuntimeException('Invalid Libpod path');
@@ -174,7 +172,7 @@ final class Libpod
             CURLOPT_CUSTOMREQUEST => self::text($method),
             CURLOPT_CONNECTTIMEOUT => 3,
             CURLOPT_TIMEOUT => $timeout,
-            CURLOPT_HTTPHEADER => [...$headers, 'Expect:', 'Connection: close', $method === 'PUT' ? 'Content-Type: application/x-tar' : 'Content-Type: application/json'],
+            CURLOPT_HTTPHEADER => ['Expect:', 'Connection: close', $method === 'PUT' ? 'Content-Type: application/x-tar' : 'Content-Type: application/json'],
             CURLOPT_WRITEFUNCTION => static function (\CurlHandle $curl, string $chunk) use (&$output): int {
                 if (strlen($output) + strlen($chunk) > self::MAX_BYTES) {
                     return 0;
@@ -193,14 +191,31 @@ final class Libpod
         $this->checkSocket();
         $result = curl_exec($curl);
         $this->checkSocket();
-        if ($result === false) {
-            throw new RuntimeException("Libpod $method $path failed: " . curl_error($curl));
-        }
         $status = curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
-        if (!in_array($status, $expected, true)) {
+        if ($result === false || !in_array($status, $expected, true)) {
+            // Never expose daemon or transport diagnostics from a registry operation.
+            if ($method === 'POST' && explode('?', $path, 2)[0] === 'images/pull') {
+                $reason = $result === false ? 'transport failure, check the service socket' : "HTTP $status";
+                throw new RuntimeException("Libpod pull failed ($reason). " . self::PULL_HINT, $result === false ? 0 : $status);
+            }
+            if ($result === false) {
+                throw new RuntimeException("Libpod $method $path failed: " . curl_error($curl));
+            }
             $error = json_decode($output, true);
-            $message = !$headers && is_array($error) && is_string($error['message'] ?? null) ? substr($error['message'], 0, 512) : '';
-            throw new RuntimeException("Libpod $method $path returned HTTP $status: $message", $status);
+            $message = is_array($error) && is_string($error['message'] ?? null) ? substr($error['message'], 0, 512) : '';
+            $description = "Libpod $method $path returned HTTP $status: $message";
+            // Podman 5.4.2 reports ErrVolumeExists as HTTP 500, not 409.
+            if ($method === 'POST' && (
+                ($status === 409 && in_array($path, ['networks/create', 'containers/create'], true))
+                || ($path === 'volumes/create' && $status === 500 && is_array($error) && ($error['cause'] ?? null) === 'volume already exists')
+            )) {
+                throw new CreateConflict($description, $status);
+            }
+            if ($method === 'DELETE' && $status === 409 && preg_match('~^volumes/[^/?]+$~D', $path)
+                && is_array($error) && ($error['cause'] ?? null) === 'volume is being used' && ($error['response'] ?? null) === 409) {
+                throw new VolumeInUse($description, $status);
+            }
+            throw new RuntimeException($description, $status);
         }
         return $output;
     }
@@ -234,39 +249,21 @@ final class Libpod
             if ($error->getCode() !== 404) {
                 throw $error;
             }
-            $path = 'images/pull?quiet=true&reference=' . rawurlencode($reference);
-            $output = $this->request('POST', $path, [200], null, self::authHeaders($registry), 180);
-            $report = self::map(json_decode($output, true, 64, JSON_THROW_ON_ERROR));
-            if (!empty($report['error']) || !is_array($report['images'] ?? null) || !$report['images']) {
-                throw new RuntimeException("Libpod could not pull $reference (check registry access and credentials)");
-            }
+            $this->pull($reference);
         }
         return $reference;
     }
 
-    /** @return list<string> */
-    public static function authHeaders(string $registry): array
+    private function pull(string $reference): void
     {
-        // Otherwise let the local service use its normal containers/image configuration.
-        $file = getenv('REGISTRY_AUTH_FILE');
-        if ($file === false || $file === '') {
-            return [];
+        $path = 'images/pull?quiet=true&reference=' . rawurlencode($reference);
+        $output = $this->request('POST', $path, [200], timeout: 180);
+        $report = json_decode($output, false, 64);
+        if (!$report instanceof \stdClass || ($report->error ?? '') !== ''
+            || !is_array($report->images ?? null) || !$report->images
+            || array_filter($report->images, static fn (mixed $id): bool => !is_string($id) || $id === '')) {
+            throw new RuntimeException('Libpod pull failed or returned an invalid report. ' . self::PULL_HINT);
         }
-        if (!is_file($file) || ($contents = @file_get_contents($file, false, null, 0, 1048576)) === false) {
-            throw new RuntimeException('Cannot read Podman REGISTRY_AUTH_FILE');
-        }
-        $config = self::map(json_decode($contents, true, 64, JSON_THROW_ON_ERROR));
-        $auths = self::map($config['auths'] ?? []);
-        if (!isset($auths[$registry])) {
-            return [];
-        }
-        $credentials = base64_decode(self::text(self::map($auths[$registry])['auth'] ?? null), true);
-        if ($credentials === false || !str_contains($credentials, ':')) {
-            throw new RuntimeException('Invalid Podman registry credentials');
-        }
-        [$username, $password] = explode(':', $credentials, 2);
-        $auth = json_encode(compact('username', 'password'), JSON_THROW_ON_ERROR);
-        return ['X-Registry-Auth: ' . strtr(base64_encode($auth), '+/', '-_')];
     }
 
     public static function frames(string $data): string

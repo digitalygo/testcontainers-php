@@ -16,6 +16,7 @@ final class Allocation
     private readonly string $nonce;
     private bool $attempted = false;
     private bool $confirmed = false;
+    private bool $volumeDeleteAttempted = false;
 
     public function __construct(
         private readonly Libpod $api,
@@ -28,6 +29,21 @@ final class Allocation
         }
         self::validateName($name);
         $this->nonce = bin2hex(random_bytes(24));
+    }
+
+    public static function generatedName(): string
+    {
+        // Two leading zero bits, 48 big-endian Unix milliseconds, 80 random bits.
+        $bytes = substr(pack('J', (int) floor(microtime(true) * 1000)), 2) . random_bytes(10);
+        $bits = '00';
+        foreach (str_split($bytes) as $byte) {
+            $bits .= sprintf('%08b', ord($byte));
+        }
+        $name = 'tc-php-';
+        foreach (str_split($bits, 5) as $group) {
+            $name .= '0123456789ABCDEFGHJKMNPQRSTVWXYZ'[(int) bindec($group)];
+        }
+        return $name;
     }
 
     public static function validateName(string $name): void
@@ -48,11 +64,8 @@ final class Allocation
         $this->attempted = true;
         try {
             $reply = $this->api->json('POST', "$this->kind/create", $spec, $this->kind === 'networks' ? 200 : 201);
-        } catch (RuntimeException $e) {
-            // A name conflict rejects this POST. Other failures may hide a committed or late effect.
-            if ($e->getCode() === 409) {
-                $this->attempted = false;
-            }
+        } catch (CreateConflict $e) {
+            $this->attempted = false;
             throw $e;
         }
         $this->identity = $this->identity($reply);
@@ -159,7 +172,21 @@ final class Allocation
                 return true;
             }
         }
-        $this->api->request('DELETE', $path, [200, 204, 404]);
+        if ($this->kind === 'volumes') {
+            // A prior DELETE may still commit. LookupVolume can then match a longer name.
+            if ($this->volumeDeleteAttempted) {
+                return false;
+            }
+            $this->volumeDeleteAttempted = true;
+            try {
+                $this->api->request('DELETE', $path, [204]);
+            } catch (VolumeInUse) {
+                $this->volumeDeleteAttempted = false;
+                return false;
+            }
+        } else {
+            $this->api->request('DELETE', $path, [200, 204, 404]);
+        }
         // Some Libpod endpoints return 200 with a per-object removal error.
         return !$this->owned() && $this->confirmAbsence();
     }

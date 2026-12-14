@@ -91,8 +91,15 @@ if (!isset($argv) || count($argv) !== 5 || getenv('TESTCONTAINERS_PROVIDER') !==
 }
 [, $name, $external, $directory, $pull] = $argv;
 $session = PodmanSession::getInstance();
-$network = $session->createNetwork("$name-net");
-$volume = $session->createVolume("$name-vol");
+$network = $session->createNetwork();
+$volume = $session->createVolume();
+echo 'ALLOCATED ' . getmypid() . " $name $network $volume\n";
+fflush(STDOUT);
+$read = [STDIN];
+$write = $except = null;
+if (stream_select($read, $write, $except, 120) !== 1 || fgets(STDIN) !== "start\n") {
+    throw new RuntimeException('Missing concurrent fixture');
+}
 $server = fixture($name)
     ->withNetwork($network)->withAliases(['web'])
     ->withVolume($volume, '/data')
@@ -104,22 +111,24 @@ $shared = fixture("$name-shared")
     ->start();
 check(
     in_array($external, $shared->getNetworkNames(), true)
-    && $shared->exec(['sh', '-c', 'echo "$1" >/shared/probe && cat /shared/probe', 'sh', $name]) === $name,
+    && $shared->exec(['sh', '-c', 'echo "$1" >"/shared/$1" && cat "/shared/$1"', 'sh', $name]) === $name,
     'external mounts'
 );
 
-if (str_ends_with($name, '-live')) {
+function operationProbes(StartedGenericContainer $server, string $name, string $network, string $volume, string $directory, string $pull): void
+{
     httpProbe($server);
     check($server->getLabels()['php.acceptance'] === $name && in_array($network, $server->getNetworkNames(), true)
         && $server->getNetworkId($network) !== '' && $server->getIpAddress($network) !== '', 'inspect network and labels');
     $server->exec(['sh', '-c', 'printf named >/data/probe']);
     $peer = fixture("$name-peer")->withNetwork($network)->withVolume($volume, '/data')
-        ->withMount($directory, '/bind')
+        ->withMount($directory, '/bind')->withTmpfs('/scratch')
         ->withCopyContentToContainer([['content' => 'inline', 'target' => '/tmp/content']])
         ->withCopyFilesToContainer([['source' => "$directory/file", 'target' => '/tmp/file']])
         ->withCopyDirectoriesToContainer([['source' => $directory, 'target' => '/tmp/copied']])
         ->withEntryPoint('/bin/sh')->withCommand(['-c', 'while ! test -e /tmp/done; do sleep 1; done; exit 23'])
         ->start();
+    check($peer->exec(['stat', '-f', '-c', '%T', '/scratch']) === 'tmpfs', 'tmpfs mount');
     check(str_contains($peer->exec(['wget', '-T', '4', '-qO-', 'http://web/']), 'Welcome to nginx!'), 'alias DNS');
     check($peer->exec(['cat', '/data/probe', '/bind/file', '/tmp/content', '/tmp/file', '/tmp/copied/file'])
         === 'namedboundinlineboundbound', 'named volume, bind and three copy APIs');
@@ -135,6 +144,9 @@ if (str_ends_with($name, '-live')) {
     $peer->stop();
     httpProbe($server->restart());
     readinessProbes($name);
+    $temporary = fixture("$name-auto")->withAutoRemove(true)->withEntryPoint('/bin/sh')
+        ->withCommand(['-c', 'while ! test -e /tmp/done; do sleep 1; done'])->start();
+    $temporary->exec(['touch', '/tmp/done']);
     try {
         fixture("$name-failed")->withWait(new WaitForLog('never-ready', false, 500, 100))->start();
         check(false, 'wait should fail');
@@ -156,12 +168,14 @@ if (str_ends_with($name, '-live')) {
     }
 }
 
+operationProbes($server, $name, $network, $volume, $directory, $pull);
 echo 'READY ' . getmypid() . " $name " . $server->getId() . "\n";
 fflush(STDOUT);
 $read = [STDIN];
 $write = $except = null;
 if (stream_select($read, $write, $except, 150) === 1 && fgets(STDIN) === "close\n") {
-    check($shared->exec(['cat', '/shared/probe']) === str_replace('-live', '-kill', $name), 'shared data survived');
+    $other = str_replace('-live', '-kill', $name);
+    check($shared->exec(['cat', "/shared/$other"]) === $other, 'shared data survived');
     httpProbe($server);
     $server->stop();
 }

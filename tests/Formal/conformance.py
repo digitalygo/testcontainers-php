@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import select
 import signal
 import socketserver
@@ -17,14 +18,37 @@ ROOT = Path(__file__).resolve().parents[2]
 PREFIX = '/v5.4.2/libpod/'
 ID = 'c' * 64
 CONFIRM = {'networks': f"networks/{'a' * 64}/json", 'volumes': 'volumes/volume/exists'}
-INCOMPLETE = ('replacement', 'remounted', 'unknown', 'lookup', 'renamed')
+INCOMPLETE = ('replacement', 'remounted', 'unknown', 'lookup', 'renamed', 'delete-stalled')
+BUSY = {'cause': 'volume is being used', 'message': 'volume in use: volume is being used', 'response': 409}
+DELETE = {
+    'delete-lost': (None, None),
+    'delete-compensation': (None, None),
+    'delete-unknown': (500, BUSY),
+    'delete-stalled': (409, dict(BUSY, cause='unknown')),
+    'delete-busy': (409, BUSY),
+    'delete-accepted': (204, None),
+}
+# kind, expected POST count, verified create returned, matching effect compensated or closed
+FACTORY = {
+    'retry-network': ('networks', 3, True, True),
+    'retry-volume': ('volumes', 2, True, True),
+    'exhaust': ('volumes', 3, False, False),
+    'explicit-volume': ('volumes', 1, False, False),
+    'generic': ('volumes', 1, False, True),
+    'wrong-status': ('volumes', 1, False, True),
+    'wrong-kind': ('networks', 1, False, True),
+    'uncertain': ('networks', 2, False, True),
+    'inspect-conflict': ('networks', 1, False, True),
+    'mismatch': ('volumes', 1, False, True),
+}
+ULID = re.compile(r'tc-php-[0-7][0-9A-HJKMNP-TV-Z]{25}')
 PROGRAM = r'''
 require 'vendor/autoload.php';
 use Testcontainers\ContainerClient\PodmanSession;
 use Testcontainers\Container\GenericContainer;
 try {
     $s = PodmanSession::getInstance();
-    if (getenv('TRIAL') === 'interrupted') {
+    if (in_array(getenv('TRIAL'), ['interrupted', 'cancel-retry'], true)) {
         $other = proc_open([PHP_BINARY, '-r', '
             echo "ready\n";
             $end = microtime(true) + 60;
@@ -38,7 +62,26 @@ try {
     fflush(STDOUT);
     if (fgets(STDIN) !== "go\n") { throw new RuntimeException('missing test release'); }
     $trial = getenv('TRIAL');
-    if (in_array($trial, ['pending', 'unknown'], true)) {
+    if ($trial === 'cancel-retry') {
+        $s->createVolume('volume');
+        $s->createNetwork();
+    } elseif (str_starts_with($trial, 'delete-')) {
+        try {
+            $s->createVolume('volume');
+            if ($trial === 'delete-compensation') { throw new LogicException('lost POST succeeded'); }
+        } catch (RuntimeException $error) {
+            if ($trial !== 'delete-compensation' || $error->getCode() !== 1) { throw $error; }
+        }
+    } elseif (getenv('FACTORY')) {
+        try {
+            $name = getenv('FACTORY') === 'networks' ? $s->createNetwork()
+                : ($trial === 'explicit-volume' ? $s->createVolume('exact.Volume-1') : $s->createVolume());
+            echo $name, "\n";
+        } catch (RuntimeException $error) {
+            if ($error->getCode() !== 1) { throw $error; }
+            echo "failed\n";
+        }
+    } elseif (in_array($trial, ['pending', 'unknown'], true)) {
         try {
             $s->createNetwork('network');
             throw new LogicException('uncertain create succeeded');
@@ -84,8 +127,11 @@ class Peer(socketserver.UnixStreamServer):
         self.resume = threading.Event()
         self.drained = threading.Event()
         self.requests = []
+        self.attempts = []
+        self.start_ms = time.time_ns() // 1_000_000
         self.objects = {}
         self.deleted = []
+        self.volume_deletes = 0
         self.stops = 0
         self.inspects = 0
         self.readbacks = 0
@@ -114,7 +160,39 @@ class Peer(socketserver.UnixStreamServer):
             data = {k.lower(): v for k, v in spec.items()}
             labels = data['labels']
             require(len(labels['org.testcontainers.php.session']) == 64, 'missing ownership')
+            if trial in FACTORY:
+                expected, count, success, effect = FACTORY[trial]
+                name = data['name']
+                require(kind == expected and len(self.attempts) < count, 'unexpected retry')
+                if trial == 'explicit-volume':
+                    require(name == 'exact.Volume-1', 'explicit name changed')
+                else:
+                    require(ULID.fullmatch(name), 'noncanonical ULID')
+                    stamp = 0
+                    for digit in name[7:17]:
+                        stamp = stamp * 32 + '0123456789ABCDEFGHJKMNPQRSTVWXYZ'.index(digit)
+                    require(self.start_ms <= stamp <= time.time_ns() // 1_000_000, 'not Unix milliseconds')
+                self.attempts.append((name, labels['org.testcontainers.php.session'], labels['org.testcontainers.php.allocation']))
+                if len(self.attempts) < count or not effect:
+                    return (409, {'cause': 'network already exists'}) if kind == 'networks' else (500, {'cause': 'volume already exists'})
+                obj = {'name': name, 'labels': labels, 'id': 'a' * 64, 'CreatedAt': '2026-01-01T00:00:00Z'}
+                self.objects[kind] = obj
+                if trial == 'generic':
+                    return 500, {'message': 'volume already exists', 'cause': 'volume already exists!'}
+                if trial == 'wrong-status':
+                    return 409, {'cause': 'volume already exists'}
+                if trial == 'wrong-kind':
+                    return 500, {'cause': 'volume already exists'}
+                if trial == 'uncertain':
+                    return None, None
+                return (200 if kind == 'networks' else 201), obj
             if kind == 'networks':
+                if trial == 'cancel-retry':
+                    require(ULID.fullmatch(data['name']), 'missing generated network name')
+                    self.created.set()
+                    require(self.resume.wait(5), 'caller did not die')
+                    return 409, {}
+                require(data['name'] == 'network', 'explicit network name changed')
                 if trial == 'conflict':
                     self.objects[kind] = {'name': 'network', 'labels': {}, 'id': 'b' * 64}
                     return 409, {}
@@ -125,8 +203,13 @@ class Peer(socketserver.UnixStreamServer):
                     return 503, {}
                 return 200, obj
             if kind == 'volumes':
+                require(data['name'] == 'volume', 'explicit volume name changed')
                 obj = {'Name': 'volume', 'Labels': labels, 'CreatedAt': '2026-01-01T00:00:00Z'}
                 self.objects[kind] = obj
+                if trial in DELETE:
+                    self.objects['control'] = {'Name': 'volume-independent', 'Labels': {}}
+                    if trial == 'delete-compensation':
+                        return None, None
                 return 201, obj
             require(kind == 'containers', 'unexpected allocation')
             if trial == 'interrupted':
@@ -140,6 +223,26 @@ class Peer(socketserver.UnixStreamServer):
                 self.late = trial == 'late'
                 return None, None
             return 201, {'Id': ID}
+        if trial in FACTORY:
+            require(key == self.attempts[-1][0] or path == CONFIRM['networks'], 'touched rejected name')
+            if not self.inspects and trial in ('inspect-conflict', 'mismatch'):
+                self.inspects += 1
+                return (409, {}) if trial == 'inspect-conflict' else (200, dict(self.objects[kind], labels={}))
+        if trial in DELETE:
+            require(kind == 'volumes' and key == 'volume', 'touched independent control')
+            if method == 'DELETE':
+                require(not tail, 'invalid DELETE route')
+                self.volume_deletes += 1
+                if self.volume_deletes == 1:
+                    return DELETE[trial]
+                # Record unexpected repeats without simulating any prefix mutation.
+                if trial != 'delete-busy':
+                    self.failure = f'{trial}: repeated volume DELETE without an in-use rejection'
+            elif tail == ['json'] and self.volume_deletes == 1:
+                self.readbacks += 1
+                if self.readbacks == 3 and trial not in ('delete-stalled', 'delete-busy'):
+                    del self.objects[kind]
+                    self.deleted.append(kind)
         if path == CONFIRM.get(kind):
             require(method == 'GET', 'unexpected confirmation method')
             present = kind in self.objects
@@ -196,7 +299,7 @@ class Peer(socketserver.UnixStreamServer):
         del self.objects[kind]
         if not self.objects:
             self.drained.set()
-        return 200, []
+        return (204, None) if kind == 'volumes' else (200, [])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -217,7 +320,7 @@ def run(peer):
     trial = peer.trial
     release = Path(peer.server_address).with_name('release')
     env = dict(os.environ, TESTCONTAINERS_PROVIDER='podman', CONTAINER_HOST='unix://' + peer.server_address,
-               TRIAL=trial, RELEASE=str(release))
+               TRIAL=trial, RELEASE=str(release), FACTORY=FACTORY[trial][0] if trial in FACTORY else '')
     with subprocess.Popen(['php', '-r', PROGRAM], env=env, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         # Process loading and the helper handshake are not part of the allocation budget.
         require(select.select([proc.stdout], [], [], 60)[0], f'{trial}: PHP startup timed out: {peer.requests}')
@@ -226,7 +329,7 @@ def run(peer):
         if first == 'ready' or first.isdecimal():
             proc.stdin.write('go\n')
             proc.stdin.flush()
-        if trial == 'interrupted':
+        if trial in ('interrupted', 'cancel-retry'):
             descendant = int(first)
             require(peer.created.wait(5), 'no in-flight POST')
             fd = os.pidfd_open(proc.pid)
@@ -252,6 +355,18 @@ def run(peer):
                 stdout = first + stdout
             else:
                 require(first == 'ready', f'{trial}: handshake failed: {first}')
+            if trial in FACTORY:
+                kind, count, success, effect = FACTORY[trial]
+                require(len(peer.attempts) == count, f'{trial}: expected {count} attempts, got {len(peer.attempts)}')
+                names, sessions, allocations = zip(*peer.attempts)
+                require(len(set(names)) == len(set(allocations)) == count and len(set(sessions)) == 1, 'stale intent')
+                require(proc.returncode == 0 and stdout == (names[-1] if success else 'failed') + '\nclosed', trial)
+                require(peer.deleted == ([kind] if effect else []) and not peer.objects, 'incorrect factory cleanup')
+                require(peer.requests[2:2+count] == [('POST', kind + '/create')] * count, 'reconciled collision')
+                require(effect or len(peer.requests) == 2 + count, 'touched collision')
+                require(peer.failure is None, peer.failure)
+                print('PASS', trial)
+                return
             if trial in INCOMPLETE:
                 require(proc.returncode == 4 and stdout.startswith('rejected: Podman cleanup incomplete:'),
                         f'{trial}: expected incomplete drain: {stdout}')
@@ -263,12 +378,24 @@ def run(peer):
     require(peer.failure is None, peer.failure)
     if trial in ('rootful', 'version', 'helper'):
         require(all(p == 'info' for _, p in peer.requests) and not peer.objects, 'not fail-closed')
+    elif trial in DELETE:
+        busy = trial == 'delete-busy'
+        stalled = trial == 'delete-stalled'
+        require(peer.volume_deletes == (2 if busy else 1), f'{trial}: {peer.volume_deletes} DELETE attempts')
+        require(peer.readbacks >= (1 if busy else 3), f'{trial}: missing passive inspection')
+        require(peer.objects.pop('control') == {'Name': 'volume-independent', 'Labels': {}}, 'control changed')
+        require(set(peer.objects) == ({'volumes'} if stalled else set()), 'unexpected volume state')
+        require(peer.confirmations == ([] if stalled else [('volumes', False)]), 'missing exact absence check')
     elif trial in ('pending', 'unknown'):
         require([p for m, p in peer.requests if m == 'POST'] == ['networks/create'], 'second POST admitted')
         require(peer.deleted == (['networks'] if trial == 'pending' else []) and not peer.objects, 'wrong compensation')
     elif trial in ('absent', 'lookup', 'renamed'):
         require(not peer.deleted and not peer.stops, 'mutation without positive ownership')
         require(set(peer.objects) == (set() if trial == 'absent' else {'containers'}), 'wrong inspection outcome')
+    elif trial == 'cancel-retry':
+        require([p for m, p in peer.requests if m == 'POST'] == ['volumes/create', 'networks/create'],
+                'retry after caller death')
+        require(peer.deleted == ['volumes'] and not peer.objects, 'missing earlier cleanup')
     elif trial == 'conflict':
         require(not peer.deleted and set(peer.objects) == {'networks'}, 'existing resource removed')
     elif trial == 'remounted':
@@ -300,7 +427,13 @@ def execute(case):
 
 
 if __name__ == '__main__':
-    for case in ('version', 'rootful', 'helper', 'normal', 'conflict', 'retry', 'readback', 'negative', 'lost', 'late', 'interrupted', 'pending', 'absent'):
+    for case in DELETE:
+        if case not in INCOMPLETE:
+            execute(case)
+    for case in FACTORY:
+        execute(case)
+    for case in ('version', 'rootful', 'helper', 'normal', 'conflict', 'retry', 'readback', 'negative',
+                 'lost', 'late', 'interrupted', 'cancel-retry', 'pending', 'absent'):
         execute(case)
     # Each persistent failure uses a separate peer and the real 35-second helper retry window.
     for case in INCOMPLETE:

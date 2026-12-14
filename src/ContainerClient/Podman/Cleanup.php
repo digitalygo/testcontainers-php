@@ -8,6 +8,8 @@ use RuntimeException;
 use Throwable;
 
 // Standalone CLI entry point. Do not bootstrap an application's autoloader or shutdown hooks.
+require_once __DIR__ . '/CreateConflict.php';
+require_once __DIR__ . '/VolumeInUse.php';
 require_once __DIR__ . '/Libpod.php';
 require_once __DIR__ . '/Allocation.php';
 
@@ -64,31 +66,18 @@ final class Cleanup
                 break;
             }
             try {
-                $name = Libpod::text($command['name'] ?? null);
                 if ($kind === 'stop') {
-                    $result = $this->stop($name);
+                    $result = $this->stop(Libpod::text($command['name'] ?? null));
                 } else {
                     foreach ($this->resources as $prior) {
                         if ($prior->pending()) {
                             throw new RuntimeException('An earlier Podman allocation is unresolved; close the session');
                         }
                     }
-                    // The helper executes the POST itself, so a killed caller cannot interrupt registration.
-                    $resource = new Allocation($this->api, $this->token, $kind, $name);
-                    $this->resources[] = $resource;
-                    $key = array_key_last($this->resources);
-                    try {
-                        $result = $resource->create(Libpod::map($command['spec'] ?? []));
-                    } catch (Throwable $failure) {
-                        try {
-                            if ($resource->remove()) {
-                                unset($this->resources[$key]);
-                            }
-                        } catch (Throwable) {
-                            // Failed compensation is retried at shutdown.
-                        }
-                        throw $failure;
-                    }
+                    $automatic = in_array($kind, ['networks', 'volumes'], true)
+                        && array_key_exists('name', $command) && $command['name'] === null;
+                    $name = $automatic ? null : Libpod::text($command['name'] ?? null);
+                    $result = $this->allocate($kind, $name, Libpod::map($command['spec'] ?? []));
                 }
                 if (!self::reply($result)) {
                     break;
@@ -99,6 +88,41 @@ final class Cleanup
                 }
             }
         }
+    }
+
+    /** @param array<string,mixed> $spec */
+    private function allocate(string $kind, ?string $name, array $spec): string
+    {
+        $rejected = [];
+        while ($this->alive()) {
+            $candidate = $name ?? Allocation::generatedName();
+            if (isset($rejected[$candidate])) {
+                throw new RuntimeException('Repeated Podman allocation name');
+            }
+            // Register each independent intent before the helper itself executes the POST.
+            $resource = new Allocation($this->api, $this->token, $kind, $candidate);
+            $this->resources[] = $resource;
+            $key = array_key_last($this->resources);
+            try {
+                return $resource->create($spec);
+            } catch (CreateConflict $failure) {
+                unset($this->resources[$key]);
+                $rejected[$candidate] = true;
+                if ($name !== null || count($rejected) >= 3) {
+                    throw $failure;
+                }
+            } catch (Throwable $failure) {
+                try {
+                    if ($resource->remove()) {
+                        unset($this->resources[$key]);
+                    }
+                } catch (Throwable) {
+                    // Failed compensation is retried at shutdown.
+                }
+                throw $failure;
+            }
+        }
+        throw new RuntimeException('Podman caller exited during allocation');
     }
 
     private function stop(string $id): string
