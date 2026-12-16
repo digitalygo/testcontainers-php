@@ -9,14 +9,52 @@ use Docker\API\Model\ContainerState;
 use Docker\API\Model\NetworkSettings;
 use Docker\API\Model\PortBinding;
 use Docker\Docker as DockerClient;
+use Docker\Stream\DockerRawStream;
+use Http\Discovery\Psr17FactoryDiscovery;
 use PHPUnit\Framework\TestCase;
 use Testcontainers\Container\StartedGenericContainer;
+use Testcontainers\Wait\WaitForContainer;
+use Testcontainers\Wait\WaitForLog;
 
 /**
  * @covers \Testcontainers\Container\StartedGenericContainer
  */
 class StartedGenericContainerTest extends TestCase
 {
+    /**
+     * @uses \Testcontainers\Wait\BaseWaitStrategy
+     * @uses \Testcontainers\Wait\WaitForContainer
+     * @uses \Testcontainers\Wait\WaitForLog
+     */
+    public function testRunningContainerCanReturnEmptyLogsBeforeMarkerAppears(): void
+    {
+        $streams = Psr17FactoryDiscovery::findStreamFactory();
+        $stderr = "starting\n";
+        $stdout = "Hello from logs!\n";
+        $starting = pack('CxxxN', 2, strlen($stderr)) . $stderr;
+        $ready = $starting . pack('CxxxN', 1, strlen($stdout)) . $stdout;
+
+        $docker = $this->createMock(DockerClient::class);
+        $docker->expects(self::once())->method('containerInspect')->with('container-id')
+            ->willReturn((new ContainersIdJsonGetResponse200())->setState((new ContainerState())->setStatus('running')));
+        $docker->expects(self::exactly(5))->method('containerLogs')
+            ->with('container-id', ['stdout' => true, 'stderr' => true])
+            ->willReturnOnConsecutiveCalls(
+                new DockerRawStream($streams->createStream('')),
+                new DockerRawStream($streams->createStream('')),
+                new DockerRawStream($streams->createStream($starting)),
+                new DockerRawStream($streams->createStream($ready)),
+                new DockerRawStream($streams->createStream($ready)),
+            );
+        $container = new StartedGenericContainer('container-id', $docker);
+
+        (new WaitForContainer())->wait($container);
+        self::assertSame('', $container->logs());
+
+        (new WaitForLog('Hello from logs!', pollInterval: 0))->wait($container);
+        self::assertSame("starting\nHello from logs!", $container->logs());
+    }
+
     public function testDockerExitCodeReadsFreshStateWithoutReplacingInjectedClient(): void
     {
         $docker = $this->createMock(DockerClient::class);

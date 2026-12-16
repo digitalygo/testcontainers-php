@@ -187,6 +187,7 @@ class StartedGenericContainerTest extends ContainerTestCase
     {
         $container = (new GenericContainer('alpine'))
             ->withCommand(['sh', '-c', 'echo "Hello from logs!" && tail -f /dev/null'])
+            ->withWait(new WaitForLog('Hello from logs!'))
             ->start();
 
         $this->container = $container;
