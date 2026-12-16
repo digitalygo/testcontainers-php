@@ -16,7 +16,7 @@ class MongoDBContainerTest extends ContainerTestCase
             $this->markTestSkipped('MongoDB extension is not installed');
         }
 
-        $this->container = (new MongoDBContainer())->start();
+        $this->container = (new MongoDBContainer())->withLoopbackBinding()->start();
     }
 
     public function testMongoDBContainer(): void

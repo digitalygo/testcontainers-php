@@ -140,6 +140,7 @@ class GenericContainerTest extends TestCase
     {
         $container = (new GenericContainer('nginx'))
             ->withExposedPorts(80)
+            ->withLoopbackBinding()
             ->withWait(new WaitForHostPort())
             ->start();
         $firstMappedPort = $container->getFirstMappedPort();
@@ -153,6 +154,7 @@ class GenericContainerTest extends TestCase
     {
         $container = (new GenericContainer('nginx'))
             ->withExposedPorts(80)
+            ->withLoopbackBinding()
             ->withWait((new WaitForHttp())->withMethod('GET')->withPath('/'))
             ->start();
         $firstMappedPort = $container->getFirstMappedPort();
@@ -166,6 +168,7 @@ class GenericContainerTest extends TestCase
     {
         $container = (new GenericContainer('nginx'))
             ->withExposedPorts(80)
+            ->withLoopbackBinding()
             ->withWait((new WaitForHttp(80))->withMethod('GET')->withPath('/'))
             ->start();
         $mappedPort = $container->getMappedPort(80);
@@ -180,6 +183,7 @@ class GenericContainerTest extends TestCase
         $waitStrategy = (new WaitForHttp(80))->withPath('/');
 
         $firstContainer = (new GenericContainer('nginx'))
+            ->withLoopbackBinding()
             ->withExposedPorts(80)
             ->withWait($waitStrategy)
             ->start();
@@ -187,6 +191,7 @@ class GenericContainerTest extends TestCase
 
         // The second container must be polled on its own host port, not on the stopped container's one
         $secondContainer = (new GenericContainer('nginx'))
+            ->withLoopbackBinding()
             ->withExposedPorts(80)
             ->withWait($waitStrategy)
             ->start();
@@ -342,6 +347,7 @@ class GenericContainerTest extends TestCase
             ->withEntrypoint('node')
             ->withCommand(['index.js'])
             ->withExposedPorts(8080)
+            ->withLoopbackBinding()
             ->start();
 
         /** @var ContainersIdJsonGetResponse200|null $inspectResult */

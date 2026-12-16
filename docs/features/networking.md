@@ -25,6 +25,19 @@ echo $url . PHP_EOL;
 $container->stop();
 ```
 
+## Publish only on IPv4 loopback
+
+Docker bindings default to `0.0.0.0` (all IPv4 interfaces). Call `withLoopbackBinding()` before `start()` to request `127.0.0.1` for every published port, including ports configured by a module:
+
+```php
+$container = (new GenericContainer('nginx:alpine'))
+    ->withExposedPorts(80)
+    ->withLoopbackBinding()
+    ->start();
+```
+
+This is the Docker daemon's loopback, not the client's. Run the tests and host-side probes in the corresponding network namespace. A remote daemon or a separate test container may not be reachable that way. The setting does not change `getHost()`, allocate host ports or override a port generator. Native Podman already requests IPv4 loopback.
+
 ## Use the first mapped port
 
 If a container exposes only one port, use `getFirstMappedPort()`:

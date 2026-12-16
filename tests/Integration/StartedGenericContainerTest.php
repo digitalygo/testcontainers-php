@@ -136,6 +136,7 @@ class StartedGenericContainerTest extends ContainerTestCase
     public function testShouldRestartContainer(): void
     {
         $container = (new GenericContainer('nginx'))
+            ->withLoopbackBinding()
             ->withExposedPorts(80)
             ->start();
 
@@ -157,12 +158,16 @@ class StartedGenericContainerTest extends ContainerTestCase
         $container = (new GenericContainer('alpine'))
             ->withCommand(['sh', '-c', 'trap "exit 0" TERM; while true; do sleep 0.1; done'])
             ->withExposedPorts(8080)
+            ->withLoopbackBinding()
             ->start();
 
         $this->container = $container;
 
         // Populate the inspect cache before restarting
         self::assertGreaterThan(0, $container->getMappedPort(8080));
+        $initial = ((array) $container->getBoundPorts())['8080/tcp'];
+        self::assertCount(1, $initial);
+        self::assertSame('127.0.0.1', $initial[0]->getHostIp());
 
         $container->restart();
 
@@ -173,6 +178,8 @@ class StartedGenericContainerTest extends ContainerTestCase
         $liveBinding = $livePorts['8080/tcp'][0] ?? null;
 
         self::assertNotNull($liveBinding);
+        self::assertCount(1, $livePorts['8080/tcp']);
+        self::assertSame('127.0.0.1', $liveBinding->getHostIp());
         self::assertSame((int) $liveBinding->getHostPort(), $container->getMappedPort(8080));
     }
 
@@ -180,6 +187,7 @@ class StartedGenericContainerTest extends ContainerTestCase
     {
         $container = (new GenericContainer('alpine'))
             ->withCommand(['sh', '-c', 'echo "Hello from logs!" && tail -f /dev/null'])
+            ->withWait(new WaitForLog('Hello from logs!'))
             ->start();
 
         $this->container = $container;
@@ -208,13 +216,52 @@ class StartedGenericContainerTest extends ContainerTestCase
 
         $this->container = $container;
 
-        $host = $container->getHost();
-        self::assertSame('127.0.0.1', $host, 'Host should be 127.0.0.1');
+        $override = getenv('TESTCONTAINERS_HOST_OVERRIDE');
+        $endpoint = getenv('DOCKER_HOST');
+        try {
+            self::assertTrue(putenv('TESTCONTAINERS_HOST_OVERRIDE'));
+            if ($endpoint === false || $endpoint === '') {
+                $expected = '127.0.0.1';
+            } elseif (str_starts_with($endpoint, 'unix:') || str_starts_with($endpoint, 'npipe:')) {
+                // Local sockets resolve to localhost in the host network namespace.
+                // Inside Docker the gateway varies, so use a known TCP host after startup.
+                $expected = 'localhost';
+                if (file_exists('/.dockerenv')) {
+                    self::assertTrue(putenv('DOCKER_HOST=tcp://docker.invalid:2375'));
+                    $expected = 'docker.invalid';
+                }
+            } else {
+                $expected = parse_url($endpoint, PHP_URL_HOST);
+            }
+
+            self::assertSame($expected, $container->getHost());
+        } finally {
+            putenv($endpoint === false ? 'DOCKER_HOST' : 'DOCKER_HOST=' . $endpoint);
+            putenv($override === false ? 'TESTCONTAINERS_HOST_OVERRIDE' : 'TESTCONTAINERS_HOST_OVERRIDE=' . $override);
+        }
+    }
+
+    public function testShouldRetrieveOverriddenHost(): void
+    {
+        $container = (new GenericContainer('alpine'))
+            ->withCommand(['tail', '-f', '/dev/null'])
+            ->start();
+
+        $this->container = $container;
+
+        $previous = getenv('TESTCONTAINERS_HOST_OVERRIDE');
+        try {
+            self::assertTrue(putenv('TESTCONTAINERS_HOST_OVERRIDE=fixture.invalid'));
+            self::assertSame('fixture.invalid', $container->getHost());
+        } finally {
+            putenv($previous === false ? 'TESTCONTAINERS_HOST_OVERRIDE' : 'TESTCONTAINERS_HOST_OVERRIDE=' . $previous);
+        }
     }
 
     public function testShouldRetrieveFirstMappedPort(): void
     {
         $container = (new GenericContainer('nginx'))
+            ->withLoopbackBinding()
             ->withExposedPorts(80)
             ->start();
 
@@ -227,6 +274,7 @@ class StartedGenericContainerTest extends ContainerTestCase
     public function testShouldRetrieveMappedPort(): void
     {
         $container = (new GenericContainer('nginx'))
+            ->withLoopbackBinding()
             ->withExposedPorts(80)
             ->start();
 
@@ -274,6 +322,7 @@ class StartedGenericContainerTest extends ContainerTestCase
     public function testShouldRetrieveNetworkNames(): void
     {
         $container = (new GenericContainer('nginx'))
+            ->withLoopbackBinding()
             ->withExposedPorts(80)
             ->start();
 
@@ -287,6 +336,7 @@ class StartedGenericContainerTest extends ContainerTestCase
     public function testShouldRetrieveIpAddressFromNetwork(): void
     {
         $container = (new GenericContainer('nginx'))
+            ->withLoopbackBinding()
             ->withExposedPorts(80)
             ->start();
 

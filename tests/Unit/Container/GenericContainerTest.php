@@ -16,6 +16,13 @@ use Testcontainers\Utils\PortGenerator\PortGenerator;
 
 /**
  * @covers \Testcontainers\Container\GenericContainer
+ * @uses \Testcontainers\Container\InternetProtocol
+ * @uses \Testcontainers\ContainerClient\DockerContainerClient
+ * @uses \Testcontainers\Utils\DockerImageName
+ * @uses \Testcontainers\Utils\PortGenerator\FixedPortGenerator
+ * @uses \Testcontainers\Utils\PortGenerator\RandomUniquePortGenerator
+ * @uses \Testcontainers\Utils\PortNormalizer
+ * @uses \Testcontainers\Wait\BaseWaitStrategy::__construct
  */
 class GenericContainerTest extends TestCase
 {
@@ -54,20 +61,22 @@ class GenericContainerTest extends TestCase
     }
 
     /**
-     * @return array<string, array{?PortGenerator, ?string}>
+     * @return array<string, array{bool, bool}>
      */
     public static function portGenerators(): array
     {
         return [
-            'docker allocates by default' => [null, null],
-            'port generator' => [new FixedPortGenerator([8080]), '8080'],
+            'docker allocates by default' => [false, false],
+            'port generator' => [false, true],
+            'loopback dynamic' => [true, false],
+            'loopback fixed' => [true, true],
         ];
     }
 
     /**
      * @dataProvider portGenerators
      */
-    public function testHostPortOfExposedPort(?PortGenerator $portGenerator, ?string $hostPort): void
+    public function testHostPortOfExposedPort(bool $loopback, bool $fixed): void
     {
         $created = null;
         $docker = $this->createMock(DockerClient::class);
@@ -78,9 +87,12 @@ class GenericContainerTest extends TestCase
             }
         );
         DockerContainerClient::setDockerClient($docker);
-        $container = (new GenericContainer('nginx'))->withExposedPorts(80);
-        if ($portGenerator !== null) {
-            $container->withPortGenerator($portGenerator);
+        $container = (new GenericContainer('nginx'))->withExposedPorts(80, '53/udp');
+        if ($fixed) {
+            $container->withPortGenerator(new FixedPortGenerator([8080, 8053]));
+        }
+        if ($loopback) {
+            self::assertSame($container, $container->withLoopbackBinding());
         }
 
         try {
@@ -89,9 +101,15 @@ class GenericContainerTest extends TestCase
         }
 
         self::assertInstanceOf(ContainersCreatePostBody::class, $created);
-        $binding = $created->getHostConfig()?->getPortBindings()['80/tcp'][0] ?? null;
-        self::assertNotNull($binding);
-        self::assertSame($hostPort, $binding->isInitialized('hostPort') ? $binding->getHostPort() : null);
+        $bindings = $created->getHostConfig()?->getPortBindings() ?? [];
+        self::assertSame(['80/tcp', '53/udp'], array_keys($bindings));
+        foreach (['80/tcp' => '8080', '53/udp' => '8053'] as $port => $hostPort) {
+            self::assertCount(1, $bindings[$port]);
+            $binding = $bindings[$port][0];
+            self::assertSame($loopback ? '127.0.0.1' : '0.0.0.0', $binding->getHostIp());
+            self::assertSame($fixed, $binding->isInitialized('hostPort'));
+            self::assertSame($fixed ? $hostPort : null, $binding->getHostPort());
+        }
     }
 
     public function testSubclassCanUseProtectedPortGeneratorProperty(): void
